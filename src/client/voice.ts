@@ -59,14 +59,28 @@ export function resetAudioHealth(): void {
  * the page was in the background). Starts getUserMedia first: while the page is capturing, iOS lets audio start
  * without a tap. Called on return to the page and from any tap. Callers re-create their audio taps.
  */
+let micGen = 0;
 export async function restartMic(): Promise<MediaStream> {
+  const myGen = ++micGen;
   const old = mic;
   mic = null;
   micOpening = null;
   old?.getTracks().forEach((t) => t.stop());
-  const s = await openMic().catch((e) => {
+  // Asked while the page is hidden (or as it hides), iOS can leave getUserMedia hanging forever: give up after
+  // 6 s, and stop a microphone that still opens later so it is not left running.
+  const opening = openMic();
+  const s = await Promise.race([
+    opening,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('麦克风打开超时')), 6000)),
+  ]).catch((e) => {
+    void opening.then((late) => late.getTracks().forEach((t) => t.stop())).catch(() => {});
     throw e instanceof MicUnavailable ? e : new Error('麦克风没能重新打开，点一下屏幕再试');
   });
+  if (myGen !== micGen) {
+    // A newer restart opened its own microphone meanwhile: this one is not needed.
+    s.getTracks().forEach((t) => t.stop());
+    throw new Error('superseded');
+  }
   mic = s;
   matchContextToMic(s);
   await repairAudio();

@@ -36,3 +36,5 @@ jobs:
             node --import ./scripts/e2e/stub-ai.mjs dist-server/server.mjs > /tmp/cp-smoke/server.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8787/api/health >/dev/null && break; sleep 1; done
           node scripts/e2e/smoke.cjs http://127.0.0.1:8787 smoke-pass-123 || (tail -50 /tmp/cp-smoke/server.log; exit 1)
+          # Lock screen / other app and back (incl. a microphone request that never answers): listening must resume.
+          node scripts/e2e/background.cjs http://127.0.0.1:8787 smoke-pass-123 || (tail -50 /tmp/cp-smoke/server.log; exit 1)

@@ -146,6 +146,7 @@ export class LiveClass {
     if (!this.hiddenAt || this.paused || this.ended) return;
     const away = Date.now() - this.hiddenAt;
     this.hiddenAt = 0;
+    this.restartAt = 0; // a restart begun as the page hid may be stuck: don't wait for it
     api.diag('back', this.session.id, { awayMs: away, health: audioHealth() });
     void this.recover(away);
   };
@@ -218,13 +219,25 @@ export class LiveClass {
   needScreenTap = false;
 
   private restarting: Promise<boolean> | null = null;
-  /** Fresh microphone + audio engine + listener; true once audio with real sound is arriving again. */
+  private restartGen = 0;
+  private restartAt = 0;
+  /**
+   * Fresh microphone + audio engine + listener; true once audio is arriving again. Never waits more than 9 s:
+   * a restart begun just as the phone locked once hung forever (iOS never answered the microphone request), and
+   * every later restart waited on it, so listening never came back. A newer restart replaces a stuck one.
+   */
   private restart(): Promise<boolean> {
-    this.restarting ??= (async () => {
-      this.repairing = true;
+    if (this.restarting && Date.now() - this.restartAt < 9000) return this.restarting;
+    const gen = ++this.restartGen;
+    const current = () => gen === this.restartGen;
+    this.restartAt = Date.now();
+    this.repairing = true;
+    const run = (async () => {
       try {
         this.stopListening();
-        this.mic = await restartMic();
+        const stream = await restartMic();
+        if (!current()) return false; // a newer restart took over
+        this.mic = stream;
         this.watchMic();
         this.recorder?.switchStream(this.mic);
         if (this.paused || this.ended) return false;
@@ -233,12 +246,24 @@ export class LiveClass {
         return await this.waitHealthy(2500);
       } catch {
         return false;
-      } finally {
+      }
+    })();
+    const timed = Promise.race([
+      run,
+      new Promise<boolean>((r) =>
+        setTimeout(() => {
+          if (current()) api.diag('restart-timeout', this.session.id, { health: audioHealth() });
+          r(false);
+        }, 9000),
+      ),
+    ]).finally(() => {
+      if (current()) {
         this.repairing = false;
         this.restarting = null;
       }
-    })();
-    return this.restarting;
+    });
+    this.restarting = timed;
+    return timed;
   }
 
   private async waitHealthy(ms: number): Promise<boolean> {
@@ -317,6 +342,9 @@ export class LiveClass {
       return;
     }
     if (this.needTap) return; // waiting for the tap; restarting again without one would fail the same way
+    // The audio stops a moment before the page is reported hidden: wait, and leave it to the return if it hides.
+    await new Promise((r) => setTimeout(r, 400));
+    if (document.hidden || this.paused || this.ended || this.repairing) return;
     api.diag('stalled', this.session.id, { health: h });
     const ok = await this.restart();
     api.diag('stall-restart', this.session.id, { ok, health: audioHealth() });
