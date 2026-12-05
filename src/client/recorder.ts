@@ -73,7 +73,14 @@ export class ChunkRecorder {
 
   private next(): void {
     if (!this.stream || !this.active) return;
-    const rec = new MediaRecorder(this.stream, this.mime ? { mimeType: this.mime, audioBitsPerSecond: 32000 } : undefined);
+    // The microphone was stopped (phone locked / other app): wait for switchStream with the new one.
+    if (!this.stream.getAudioTracks().some((t) => t.readyState === 'live')) return;
+    let rec: MediaRecorder;
+    try {
+      rec = new MediaRecorder(this.stream, this.mime ? { mimeType: this.mime, audioBitsPerSecond: 32000 } : undefined);
+    } catch {
+      return;
+    }
     const parts: Blob[] = [];
     const index = this.index++;
     this.chunkStart = Date.now();
@@ -84,9 +91,14 @@ export class ChunkRecorder {
         const mime = rec.mimeType || this.mime || 'audio/mp4';
         this.onChunk(new Blob(parts, { type: mime }), index, startedAt, mime);
       }
-      if (this.active) this.next();
+      // Only the current recorder starts the next chunk (a stopped old one must not start a second chain).
+      if (this.active && this.rec === rec) this.next();
     };
-    rec.start();
+    try {
+      rec.start();
+    } catch {
+      return; // the stream died between the check and start: switchStream will start again
+    }
     this.rec = rec;
     this.timer = window.setTimeout(() => rec.state === 'recording' && rec.stop(), CHUNK_MS);
   }
