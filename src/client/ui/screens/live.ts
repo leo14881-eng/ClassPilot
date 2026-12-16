@@ -4,7 +4,7 @@
 import { formatDuration, tokenize } from '../../../shared/text';
 import type { Line } from '../../../shared/types';
 import { api } from '../../api';
-import { LiveClass } from '../../live';
+import { AudioUploadIncomplete, LiveClass } from '../../live';
 import { Recognizer, speechSupported } from '../../recognizer';
 import { h, icon, replace, toast } from '../../dom';
 import { answerBlock, openAsk, openWord } from '../sheets';
@@ -58,7 +58,15 @@ export function liveScreen(id: string): { el: HTMLElement; dispose: () => void }
     endBtn.disabled = true;
     replace(endBtn, '上传中…');
     try {
-      const s = await live.end();
+      let s;
+      try {
+        s = await live.end();
+      } catch (e) {
+        if (!(e instanceof AudioUploadIncomplete)) throw e;
+        // Never drop recordings silently: let the user choose.
+        if (!window.confirm(`${e.message}（已重试 3 次）。\n确定：不要这些录音，直接下课（整理会缺这几段）\n取消：先不下课，检查网络后再点「下课」重试`)) throw e;
+        s = await live.end(true);
+      }
       toast(s.deepReview ? '已下课，正在整理复习内容' : '已下课');
       go(`review/${s.id}`);
     } catch (e) {
@@ -125,17 +133,21 @@ export function liveScreen(id: string): { el: HTMLElement; dispose: () => void }
   );
 
   let unsub = () => {};
+  let disposed = false;
   (async () => {
     if (!speechSupported()) {
       note.textContent = '这个浏览器不支持语音识别，请用 iPhone 的 Safari 打开';
       note.className = 'err';
     }
     try {
-      const [{ session, lines }, settings] = await Promise.all([api.session(id), api.settings()]);
+      const [{ session, lines, nextAudioIndex }, settings] = await Promise.all([api.session(id), api.settings()]);
       if (session.status !== 'live') return go(`review/${id}`);
-      live = new LiveClass(session, settings.recordAudio);
+      if (disposed) return;
+      live = new LiveClass(session, settings.recordAudio, nextAudioIndex ?? 0);
       unsub = live.subscribe(render);
       await live.start(lines);
+      // Left the page while the microphone was opening: close it again.
+      if (disposed) return void live.suspend();
       render();
     } catch (e) {
       note.textContent = e instanceof Error ? e.message : String(e);
@@ -148,8 +160,10 @@ export function liveScreen(id: string): { el: HTMLElement; dispose: () => void }
     dispose: () => {
       window.clearInterval(tick);
       unsub();
-      // Leaving the screen without ending keeps the class "live"; listening stops.
-      live?.pause();
+      disposed = true;
+      // Leaving the screen without ending keeps the class "live": listening stops, the microphone
+      // is closed, the last chunk and any failed chunks are uploaded (or kept for the next visit).
+      void live?.suspend();
     },
   };
 }

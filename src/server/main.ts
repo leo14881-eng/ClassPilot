@@ -15,7 +15,7 @@ for (const p of configProblems(cfg)) console.warn(`[config] ${p}`);
 
 const store = new Store(join(cfg.dataDir, 'classpilot.db'));
 const ai = new Ai(cfg, store);
-const service = new Service(store, ai, cfg.dataDir);
+const service = new Service(store, ai, cfg.dataDir, cfg.timeZone);
 
 service.resumeProcessing();
 service.cleanupAudio();

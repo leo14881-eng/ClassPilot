@@ -16,14 +16,16 @@ git_src() { sudo -u "$RUN_USER" -H git -C "$SRC_DIR" "$@"; }
 service_ready() { [ -f "$CONFIG" ] && [ ! -f "$APP_DIR/disabled.flag" ]; }
 
 # GitHub Actions 结果：success / failure / pending / unknown
+# skipped / neutral 不算失败；但至少要有一个 success（全被跳过说明测试没跑，按 unknown 处理，不安装也不拉黑）。
 ci_state() {
     local json
     json=$(curl -fsS -m 20 -H 'Accept: application/vnd.github+json' -H 'User-Agent: ClassPilot-AutoUpdate' "$REPO_API/commits/$1/check-runs" 2>/dev/null) || { echo unknown; return; }
     echo "$json" | jq -r '.check_runs |
         if length == 0 then "unknown"
         elif any(.status != "completed") then "pending"
-        elif any(.conclusion != "success") then "failure"
-        else "success" end' 2>/dev/null || echo unknown
+        elif any(.conclusion as $c | ["success", "skipped", "neutral"] | index($c) | not) then "failure"
+        elif any(.conclusion == "success") then "success"
+        else "unknown" end' 2>/dev/null || echo unknown
 }
 
 watchdog() {
@@ -70,12 +72,15 @@ update() {
         log "已更新到 $short"
     else
         log "$short 启动后健康检查没通过，回滚"
-        rm -rf "$CUR" && mv "$PREV" "$CUR"
         echo "$latest" > "$FAILED_FILE"
         echo "$current" > "$VERSION_FILE"
+        if ! rollback_build; then
+            log "没有上一版可回滚，保留当前版本"
+            return
+        fi
         start_and_wait || log "回滚后也没能启动，见 logs/console.log"
     fi
 }
 
-watchdog
-update
+# 写在一条复合命令里：bash 先读完整行再执行，脚本文件在运行中被替换也不会读到新内容
+{ watchdog; update; exit 0; }

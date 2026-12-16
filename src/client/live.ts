@@ -1,6 +1,7 @@
 // Controller for one live class in the browser: listens (Web Speech), records audio chunks,
 // sends each utterance to the server for translation / question detection / answers.
-// Audio chunks that fail to upload are kept in memory and retried.
+// Audio chunks that fail to upload are kept in memory (per class, shared across page visits) and
+// retried; at the end of class they are retried a few times and the user is told if any still fail.
 
 import { uid } from '../shared/text';
 import type { ClassSession, Line } from '../shared/types';
@@ -8,6 +9,24 @@ import { api, ApiFail } from './api';
 import { keepScreenOn } from './device';
 import { Recognizer } from './recognizer';
 import { ChunkRecorder, recordingSupported } from './recorder';
+
+interface PendingChunk {
+  index: number;
+  startedAt: number;
+  blob: Blob;
+}
+
+/** Chunks that failed to upload, per class id. Module-level so leaving and reopening the class page keeps them. */
+const pendingBySession = new Map<string, PendingChunk[]>();
+
+const END_RETRIES = 3;
+
+/** Thrown by end() when some recording chunks still could not be uploaded. */
+export class AudioUploadIncomplete extends Error {
+  constructor(public failed: number) {
+    super(`有 ${failed} 段录音没有传上服务器`);
+  }
+}
 
 export class LiveClass {
   lines: Line[] = [];
@@ -21,12 +40,18 @@ export class LiveClass {
   private pausedMs = 0;
   private pausedAt = 0;
   private uploads: Promise<void>[] = [];
-  private pendingAudio: { index: number; startedAt: number; blob: Blob }[] = [];
+  private readonly pendingAudio: PendingChunk[];
 
+  /** `nextAudioIndex`: first free chunk index on the server, so a reopened class never reuses an index. */
   constructor(
     public session: ClassSession,
     private record: boolean,
-  ) {}
+    private nextAudioIndex = 0,
+  ) {
+    let pending = pendingBySession.get(session.id);
+    if (!pending) pendingBySession.set(session.id, (pending = []));
+    this.pendingAudio = pending;
+  }
 
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
@@ -46,8 +71,10 @@ export class LiveClass {
     this.lines = existing;
     this.startRecognizer();
     void keepScreenOn(true);
+    // Chunks a previous visit to this page could not upload: try them again now.
+    if (this.pendingAudio.length) void this.retryPending(1);
     if (this.record && recordingSupported()) {
-      this.recorder = new ChunkRecorder((blob, index, startedAt) => this.upload(index, startedAt, blob));
+      this.recorder = new ChunkRecorder((blob, index, startedAt) => this.upload(index, startedAt, blob), this.nextAudioIndex);
       try {
         await this.recorder.start();
         this.recordingNote = '录音中';
@@ -88,6 +115,35 @@ export class LiveClass {
     this.recognizer.start();
   }
 
+  /** Try failed chunks again; whatever still fails stays queued. Returns how many are left. */
+  private async retryPending(attempts: number): Promise<number> {
+    for (let attempt = 0; attempt < attempts && this.pendingAudio.length; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 1000 * attempt));
+      for (const a of this.pendingAudio.splice(0)) {
+        try {
+          await api.uploadAudio(this.session.id, a.index, a.startedAt, a.blob);
+        } catch {
+          this.pendingAudio.push(a);
+        }
+      }
+    }
+    return this.pendingAudio.length;
+  }
+
+  /**
+   * Leaving the class page without ending the class: stop listening, close the microphone,
+   * hand over the last chunk and try to upload what is pending. The class stays "live";
+   * anything that still fails stays queued for the next visit or for end().
+   */
+  async suspend(): Promise<void> {
+    this.pause();
+    this.recognizer = null;
+    void keepScreenOn(false);
+    await this.recorder?.stop();
+    await Promise.allSettled(this.uploads);
+    await this.retryPending(1);
+  }
+
   pause(): void {
     if (this.paused) return;
     this.paused = true;
@@ -103,7 +159,15 @@ export class LiveClass {
     this.paused = false;
     this.error = '';
     this.startRecognizer();
-    this.recorder?.resume();
+    if (this.recorder && !this.recorder.open) {
+      // The microphone was closed (e.g. a failed end()): reopen it, chunk numbering continues.
+      this.recorder.start().catch(() => {
+        this.recordingNote = '录音没有重新启动，课后整理会改用实时字幕';
+        this.changed();
+      });
+    } else {
+      this.recorder?.resume();
+    }
     this.changed();
   }
 
@@ -116,15 +180,24 @@ export class LiveClass {
     if (!this.paused) this.startRecognizer();
   }
 
-  async end(): Promise<ClassSession> {
-    this.recognizer?.stop();
+  /**
+   * End the class. Failed chunks are retried a few times; if some still fail, throws
+   * AudioUploadIncomplete (class not ended, chunks kept) unless `giveUpAudio` is set.
+   */
+  async end(giveUpAudio = false): Promise<ClassSession> {
+    this.pause();
     await this.recorder?.stop();
     void keepScreenOn(false);
     await Promise.allSettled(this.uploads);
-    for (const a of this.pendingAudio.splice(0)) {
-      await api.uploadAudio(this.session.id, a.index, a.startedAt, a.blob).catch(() => undefined);
+    const left = await this.retryPending(END_RETRIES);
+    if (left && !giveUpAudio) {
+      this.recordingNote = `有 ${left} 段录音上传失败`;
+      this.changed();
+      throw new AudioUploadIncomplete(left);
     }
     this.session = await api.endSession(this.session.id);
+    this.pendingAudio.length = 0;
+    pendingBySession.delete(this.session.id);
     this.changed();
     return this.session;
   }

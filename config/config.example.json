@@ -10,5 +10,6 @@
     "sttOpenrouter": "openai/whisper-1",
     "sttOpenai": "whisper-1"
   },
-  "sttProviderOptions": null
+  "sttProviderOptions": null,
+  "timeZone": "Asia/Ho_Chi_Minh"
 }

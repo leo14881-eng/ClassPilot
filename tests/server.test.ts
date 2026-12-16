@@ -2,16 +2,16 @@
 // upload audio, end class, post-class review, review items, OpenRouter -> OpenAI fallback.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Ai } from '../src/server/ai';
-import { DEFAULT_CONFIG, type ServerConfig } from '../src/server/config';
+import { DEFAULT_CONFIG, validTimeZone, type ServerConfig } from '../src/server/config';
 import { Store } from '../src/server/db';
 import { checkToken, createApp, makeToken } from '../src/server/http';
-import { Service } from '../src/server/service';
+import { msSinceLastSelf, newItem, Service } from '../src/server/service';
 
 const calls: { url: string; auth: string }[] = [];
 let openrouterBroke = false;
@@ -176,4 +176,67 @@ test('settings round-trip never exposes keys', async () => {
   assert.equal(s.profile.other, 'likes coffee');
   const status = JSON.stringify((await api('GET', 'status')).data);
   assert.ok(!status.includes('or-key') && !status.includes('oa-key'));
+});
+
+test('audio: reopening a class continues chunk numbers and never overwrites a stored chunk', async () => {
+  const s = (await api('POST', 'sessions', { school: 'ILA', topic: 'Audio', mode: 'class', deepReview: false })).data;
+  const put = (index: number, startedAt: number, byte: number) =>
+    api('PUT', `sessions/${s.id}/audio/${index}`, new Uint8Array([byte]), { 'Content-Type': 'audio/mp4', 'X-Started-At': String(startedAt) });
+
+  assert.equal((await api('GET', `sessions/${s.id}`)).data.nextAudioIndex, 0);
+  assert.equal((await put(0, 1000, 1)).data.index, 0);
+  assert.equal((await put(1, 2000, 2)).data.index, 1);
+  store.setAudioTranscript(`${s.id}-0`, 'first chunk text');
+  // Page reopened: the server tells the new recorder where to continue.
+  assert.equal((await api('GET', `sessions/${s.id}`)).data.nextAudioIndex, 2);
+  // An old client that counts from 0 again: stored under a new index, chunk 0 untouched.
+  assert.equal((await put(0, 3000, 3)).data.index, 2);
+  // Retry of a chunk that was already stored: no duplicate, nothing reset.
+  assert.equal((await put(0, 1000, 1)).data.index, 0);
+  const rows = store.audioFor(s.id);
+  assert.deepEqual(rows.map((r) => [r.index, r.startedAt]), [[0, 1000], [1, 2000], [2, 3000]]);
+  assert.equal(rows[0].transcript, 'first chunk text');
+  assert.deepEqual([...readFileSync(rows[0].path)], [1]);
+  assert.deepEqual([...readFileSync(rows[2].path)], [3]);
+});
+
+test('audio cleanup never deletes recordings of live or failed classes', async () => {
+  const mk = (status: 'live' | 'failed' | 'done') => {
+    const s = service.createSession({ school: 'ILA', topic: status, mode: 'class', deepReview: false });
+    s.status = status;
+    store.putSession(s);
+    service.saveAudio(s.id, 0, Date.now() - 1000, 'audio/mp4', Buffer.from([1]));
+    return s.id;
+  };
+  const live = mk('live');
+  const failed = mk('failed');
+  const done = mk('done');
+  const prev = service.settings().keepAudioDays;
+  service.saveSettings({ keepAudioDays: 0 });
+  try {
+    service.cleanupAudio();
+  } finally {
+    service.saveSettings({ keepAudioDays: prev });
+  }
+  assert.equal(store.audioFor(live).length, 1);
+  assert.equal(store.audioFor(failed).length, 1);
+  assert.equal(store.audioFor(done).length, 0);
+});
+
+test('question priority uses when lines were spoken, not when their analysis returned', () => {
+  assert.equal(msSinceLastSelf([], 5000), null);
+  assert.equal(msSinceLastSelf([3000], 5000), 2000);
+  // Own line spoken after the question (its analysis finished first): does not count.
+  assert.equal(msSinceLastSelf([9000], 5000), null);
+  assert.equal(msSinceLastSelf([1000, 4000, 9000], 5000), 1000);
+});
+
+test('review item dates use the learner time zone, not the server zone', () => {
+  // 2026-12-16 20:00 UTC = 2026-12-17 03:00 in Ho Chi Minh City.
+  const ts = Date.UTC(2026, 11, 16, 20, 0);
+  const s = { id: 'cx', startedAt: ts, status: 'done', school: 'ILA', topic: '', mode: 'class', deepReview: false } as const;
+  assert.equal(newItem('word', 'hello', '你好', 'class', s).source.date, '2026-12-17');
+  assert.equal(newItem('word', 'hello', '你好', 'class', s, undefined, undefined, 'UTC').source.date, '2026-12-16');
+  assert.equal(validTimeZone('Asia/Ho_Chi_Minh'), true);
+  assert.equal(validTimeZone('Mars/Base'), false);
 });

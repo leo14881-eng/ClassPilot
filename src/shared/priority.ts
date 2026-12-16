@@ -36,7 +36,7 @@ export function questionPriority(input: PriorityInput): Priority | null {
   if (mentionsName(text, input.names)) return 'you';
   if (input.mode === 'chat') return 'you';
   if (GROUP_RE.test(text)) return 'all';
-  if (input.msSinceSelf !== null && input.msSinceSelf < 12_000) return 'you';
+  if (input.msSinceSelf !== null && input.msSinceSelf >= 0 && input.msSinceSelf < 12_000) return 'you';
   const words = text.trim().split(/\s+/).length;
   if (words <= 9 && /\b(you|your)\b/i.test(text)) return 'you';
   if (input.aiTarget === 'you') return 'you';

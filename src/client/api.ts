@@ -59,12 +59,12 @@ export const api = {
   resetOpenrouter: () => call<Status>('POST', 'status/reset-openrouter'),
   sessions: () => call<ClassSession[]>('GET', 'sessions'),
   createSession: (b: Pick<ClassSession, 'school' | 'topic' | 'mode' | 'deepReview'>) => call<ClassSession>('POST', 'sessions', b),
-  session: (id: string) => call<{ session: ClassSession; lines: Line[]; review: SessionReview | null }>('GET', `sessions/${id}`),
+  session: (id: string) => call<{ session: ClassSession; lines: Line[]; review: SessionReview | null; nextAudioIndex?: number }>('GET', `sessions/${id}`),
   endSession: (id: string) => call<ClassSession>('POST', `sessions/${id}/end`),
   reprocess: (id: string) => call<ClassSession>('POST', `sessions/${id}/process`),
   analyze: (sessionId: string, line: { id: string; t: number; en: string }) => call<Line>('POST', `sessions/${sessionId}/lines`, line),
   uploadAudio: (sessionId: string, index: number, startedAt: number, blob: Blob) =>
-    call<{ ok: boolean }>('PUT', `sessions/${sessionId}/audio/${index}`, blob, {
+    call<{ ok: boolean; index?: number }>('PUT', `sessions/${sessionId}/audio/${index}`, blob, {
       headers: { 'Content-Type': blob.type || 'audio/mp4', 'X-Started-At': String(startedAt) },
     }),
   ask: (question: string, sessionId?: string) => call<AskResult>('POST', 'ask', { question, sessionId }),

@@ -42,8 +42,19 @@ export function formatDuration(ms: number): string {
   return h > 0 ? `${pad(h)}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
 }
 
-/** Local calendar date as YYYY-MM-DD. */
-export function localDate(ts: number = Date.now()): string {
+/** The learner lives in Ho Chi Minh City; the server may run in another zone (e.g. UTC). */
+export const DEFAULT_TIME_ZONE = 'Asia/Ho_Chi_Minh';
+
+/**
+ * Calendar date as YYYY-MM-DD. With `timeZone` (IANA name) the date is taken in that zone,
+ * otherwise in the runtime's local zone (fine in the browser, wrong on a UTC server).
+ */
+export function localDate(ts: number = Date.now(), timeZone?: string): string {
+  if (timeZone) {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(ts));
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  }
   const d = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;

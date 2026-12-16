@@ -108,15 +108,24 @@ export class Store {
     return { total: Number(r.total), mastered: Number(r.mastered) };
   }
 
-  putAudio(a: AudioRow): void {
-    this.db
-      .prepare(
-        'INSERT INTO audio(id, session_id, idx, started_at, mime, path, transcript) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET mime = excluded.mime, path = excluded.path, transcript = excluded.transcript',
-      )
+  /** Adds a new chunk. Returns false (and changes nothing) when a chunk with this id already exists. */
+  insertAudio(a: AudioRow): boolean {
+    const res = this.db
+      .prepare('INSERT OR IGNORE INTO audio(id, session_id, idx, started_at, mime, path, transcript) VALUES(?, ?, ?, ?, ?, ?, ?)')
       .run(a.id, a.sessionId, a.index, a.startedAt, a.mime, a.path, a.transcript);
+    return Number(res.changes) > 0;
   }
+  setAudioTranscript(id: string, transcript: string | null): void {
+    this.db.prepare('UPDATE audio SET transcript = ? WHERE id = ?').run(transcript, id);
+  }
+  /** Chunks of a class in recording order (start time, then index). */
   audioFor(sessionId: string): AudioRow[] {
-    return (this.db.prepare('SELECT * FROM audio WHERE session_id = ? ORDER BY idx').all(sessionId) as Record<string, unknown>[]).map(toAudio);
+    return (this.db.prepare('SELECT * FROM audio WHERE session_id = ? ORDER BY started_at, idx').all(sessionId) as Record<string, unknown>[]).map(toAudio);
+  }
+  /** Next free chunk index for a class (0 when it has none). */
+  nextAudioIndex(sessionId: string): number {
+    const r = this.db.prepare('SELECT MAX(idx) AS m FROM audio WHERE session_id = ?').get(sessionId) as { m: number | null } | undefined;
+    return r?.m === null || r?.m === undefined ? 0 : Number(r.m) + 1;
   }
   audioOlderThan(ts: number): AudioRow[] {
     return (this.db.prepare('SELECT * FROM audio WHERE started_at < ?').all(ts) as Record<string, unknown>[]).map(toAudio);

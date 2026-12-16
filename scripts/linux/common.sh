@@ -15,6 +15,7 @@ DOMAIN_FILE="$APP_DIR/config/domain"
 DOMAIN=$(cat "$DOMAIN_FILE" 2>/dev/null || echo 202-182-114-123.sslip.io)
 CUR="$APP_DIR/app"
 PREV="$APP_DIR/app.prev"
+SCRIPTS_PREV="$APP_DIR/scripts.prev"
 VERSION_FILE="$APP_DIR/version.txt"
 FAILED_FILE="$APP_DIR/failed-commit.txt"
 CONFIG="$APP_DIR/config/config.json"
@@ -49,14 +50,29 @@ build_src() {
     sudo -u "$RUN_USER" -H bash -c "cd '$SRC_DIR' && export NODE_OPTIONS=--max-old-space-size=512 && npm install --no-audit --no-fund --loglevel=error && npm run check"
 }
 
-# 把构建结果换上去（保留上一版，用于回滚）
+# 把构建结果换上去（app 和 scripts 都保留上一版，用于回滚）。
+# scripts 整个目录换掉而不是原地覆盖：正在运行的 auto-update.sh 不会被改写。
 deploy_build() {
-    rm -rf "$PREV"
+    rm -rf "$PREV" "$SCRIPTS_PREV"
     [ -d "$CUR" ] && mv "$CUR" "$PREV"
+    [ -d "$APP_DIR/scripts" ] && mv "$APP_DIR/scripts" "$SCRIPTS_PREV"
     mkdir -p "$CUR"
     cp -r "$SRC_DIR/dist" "$SRC_DIR/dist-server" "$CUR/"
-    cp -r "$SRC_DIR/scripts/." "$APP_DIR/scripts/"
+    cp -r "$SRC_DIR/scripts" "$APP_DIR/scripts"
     chown -R "$RUN_USER:$RUN_USER" "$CUR" "$APP_DIR/scripts"
+}
+
+# 回滚到上一版：app、scripts 一起换回，再用旧脚本按旧版本号重写 systemd 单元（含 daemon-reload）。
+# 调用前先把 VERSION_FILE 写回旧版本。没有上一版时什么也不做，返回 1。
+rollback_build() {
+    [ -d "$PREV" ] || return 1
+    rm -rf "$CUR" && mv "$PREV" "$CUR"
+    if [ -d "$SCRIPTS_PREV" ]; then
+        rm -rf "$APP_DIR/scripts" && mv "$SCRIPTS_PREV" "$APP_DIR/scripts"
+    fi
+    bash "$APP_DIR/scripts/linux/install.sh" --units
+    bash "$APP_DIR/scripts/linux/install.sh" --site >/dev/null 2>&1 || true
+    return 0
 }
 
 start_and_wait() {

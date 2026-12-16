@@ -42,8 +42,10 @@ export class Recognizer {
   private sr: SR | null = null;
   private running = false;
   private interim = '';
-  private silenceTimer: number | undefined;
-  private restartTimer: number | undefined;
+  private silenceTimer: ReturnType<typeof setTimeout> | undefined;
+  private restartTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Engines we already flushed and left: their (late) results are ignored. */
+  private retired = new WeakSet<SR>();
 
   constructor(
     private lang: string,
@@ -64,14 +66,18 @@ export class Recognizer {
   /** Stop listening; any pending interim text is emitted as final. */
   stop(): void {
     this.running = false;
-    window.clearTimeout(this.restartTimer);
+    clearTimeout(this.restartTimer);
+    // The pending interim is emitted below; the engine may still deliver the same words as a
+    // late final result, so stop listening to this engine's results first (no double line).
+    const sr = this.sr;
+    this.sr = null;
+    if (sr) this.retire(sr);
     this.flush();
     try {
-      this.sr?.stop();
+      sr?.stop();
     } catch {
       /* already stopped */
     }
-    this.sr = null;
   }
 
   get isRunning(): boolean {
@@ -83,7 +89,9 @@ export class Recognizer {
     sr.lang = this.lang;
     sr.continuous = this.continuous;
     sr.interimResults = true;
-    sr.onresult = (e) => this.handle(e);
+    sr.onresult = (e) => {
+      if (this.sr === sr && !this.retired.has(sr)) this.handle(e);
+    };
     sr.onerror = (e) => {
       if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
         this.running = false;
@@ -93,9 +101,10 @@ export class Recognizer {
       }
     };
     sr.onend = () => {
+      if (this.sr !== sr) return; // an engine we already left (stop() or a newer one)
       this.flush();
       if (this.running && this.continuous) {
-        this.restartTimer = window.setTimeout(() => this.running && this.spawn(C), 150);
+        this.restartTimer = setTimeout(() => this.running && this.sr === sr && this.spawn(C), 150);
       }
     };
     this.sr = sr;
@@ -119,13 +128,17 @@ export class Recognizer {
     }
     this.interim = interim.trim();
     this.events.onInterim?.(this.interim);
-    window.clearTimeout(this.silenceTimer);
+    clearTimeout(this.silenceTimer);
     if (this.interim) {
-      this.silenceTimer = window.setTimeout(() => {
+      this.silenceTimer = setTimeout(() => {
         // Utterance stopped changing: treat as final and restart to clear Safari's buffer.
+        // Ignore anything this engine still reports (the same words as a late final result);
+        // its onend still fires and starts a fresh engine.
+        const sr = this.sr;
+        if (sr) this.retire(sr);
         this.flush();
         try {
-          this.sr?.abort();
+          sr?.abort();
         } catch {
           /* ignore */
         }
@@ -133,8 +146,13 @@ export class Recognizer {
     }
   }
 
+  private retire(sr: SR): void {
+    this.retired.add(sr);
+    sr.onresult = null;
+  }
+
   private flush(): void {
-    window.clearTimeout(this.silenceTimer);
+    clearTimeout(this.silenceTimer);
     if (this.interim) {
       const t = this.interim;
       this.interim = '';

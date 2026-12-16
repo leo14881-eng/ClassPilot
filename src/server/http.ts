@@ -152,7 +152,7 @@ export function createApp(deps: Deps) {
     let m = path.match(/^\/api\/sessions\/([\w-]+)$/);
     if (m && method === 'GET') {
       const s = service.mustSession(m[1]);
-      return send(res, 200, { session: s, lines: store.linesFor(s.id), review: store.getReview(s.id) ?? null });
+      return send(res, 200, { session: s, lines: store.linesFor(s.id), review: store.getReview(s.id) ?? null, nextAudioIndex: service.nextAudioIndex(s.id) });
     }
     m = path.match(/^\/api\/sessions\/([\w-]+)\/end$/);
     if (m && method === 'POST') return send(res, 200, service.endSession(m[1]));
@@ -175,8 +175,8 @@ export function createApp(deps: Deps) {
     if (m && method === 'PUT') {
       const mime = String(req.headers['content-type'] ?? 'audio/mp4').split(';')[0];
       const startedAt = Number(req.headers['x-started-at']) || Date.now();
-      service.saveAudio(m[1], Number(m[2]), startedAt, mime, await readBody(req, AUDIO_LIMIT));
-      return send(res, 200, { ok: true });
+      const index = service.saveAudio(m[1], Number(m[2]), startedAt, mime, await readBody(req, AUDIO_LIMIT));
+      return send(res, 200, { ok: true, index });
     }
 
     if (path === '/api/ask' && method === 'POST') {

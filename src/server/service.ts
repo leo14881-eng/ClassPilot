@@ -6,7 +6,7 @@ import { questionPriority } from '../shared/priority';
 import { askSystem, askUser, liveSystem, liveUser, reviewSystem, reviewUser, wordSystem, wordUser } from '../shared/prompts';
 import { grade } from '../shared/schedule';
 import { mergeUserSettings, nameList, type UserSettings } from '../shared/settings';
-import { localDate, looksLikeQuestion, normalizeWord, uid } from '../shared/text';
+import { DEFAULT_TIME_ZONE, localDate, looksLikeQuestion, normalizeWord, uid } from '../shared/text';
 import type { Answer, ClassSession, Line, ReviewItem, SessionReview, WordInfo } from '../shared/types';
 import { extOf, type Ai } from './ai';
 import type { Store } from './db';
@@ -30,13 +30,15 @@ type Generated = Omit<SessionReview, 'sessionId' | 'createdAt' | 'transcript'>;
 
 export class Service {
   private processing = new Set<string>();
-  /** Time of the learner's last own line per session, for question priority. */
-  private lastSelf = new Map<string, number>();
+  /** Class times (line.t) of the learner's own lines per session, for question priority. */
+  private selfTimes = new Map<string, number[]>();
 
   constructor(
     private store: Store,
     private ai: Ai,
     private dataDir: string,
+    /** The learner's time zone, used for calendar dates (not the server's zone). */
+    private timeZone = DEFAULT_TIME_ZONE,
   ) {
     mkdirSync(join(dataDir, 'audio'), { recursive: true });
   }
@@ -101,16 +103,25 @@ export class Service {
     }
     const isSelf = !!r.isSelf;
     const isQuestion = !isSelf && (r.isQuestion ?? looksLikeQuestion(input.en));
-    const last = this.lastSelf.get(sessionId);
+    // Requests run in parallel and may finish in any order, so compare by when each line was
+    // spoken (input.t), not by when its analysis came back: only own lines spoken before this one count.
+    let selfTimes = this.selfTimes.get(sessionId);
+    if (!selfTimes) {
+      selfTimes = this.store
+        .linesFor(sessionId)
+        .filter((l) => l.kind === 'self')
+        .map((l) => l.t);
+      this.selfTimes.set(sessionId, selfTimes);
+    }
     const priority = questionPriority({
       text: input.en,
       isQuestion,
       aiTarget: r.target ?? null,
       names: nameList(s),
       mode: session.mode,
-      msSinceSelf: last === undefined ? null : input.t - last,
+      msSinceSelf: msSinceLastSelf(selfTimes, input.t),
     });
-    if (isSelf) this.lastSelf.set(sessionId, input.t);
+    if (isSelf && !selfTimes.includes(input.t)) selfTimes.push(input.t);
     const line: Line = {
       ...pending,
       zh: r.zh,
@@ -136,8 +147,8 @@ export class Service {
     );
     const result: AskResult = { answerZh: r.answerZh ?? '', say: r.say ?? [], words: r.words ?? [] };
     this.store.addItems([
-      ...result.say.map((a) => newItem('pattern', a.en, a.zh, 'ask', session)),
-      ...result.words.map((a) => newItem('word', a.en, a.zh, 'ask', session)),
+      ...result.say.map((a) => newItem('pattern', a.en, a.zh, 'ask', session, undefined, undefined, this.timeZone)),
+      ...result.words.map((a) => newItem('word', a.en, a.zh, 'ask', session, undefined, undefined, this.timeZone)),
     ]);
     return result;
   }
@@ -151,7 +162,7 @@ export class Service {
       ],
       { purpose: 'live' },
     );
-    this.store.addItems([newItem('word', normalizeWord(info.word || word), info.zh, 'lookup', session, info.ipa, info.example?.en)]);
+    this.store.addItems([newItem('word', normalizeWord(info.word || word), info.zh, 'lookup', session, info.ipa, info.example?.en, this.timeZone)]);
     return info;
   }
 
@@ -165,19 +176,46 @@ export class Service {
   }
 
   // ---------- audio ----------
-  saveAudio(sessionId: string, index: number, startedAt: number, mime: string, body: Buffer): void {
+  /**
+   * Store one recorded chunk and return the index it was stored under. Never overwrites a
+   * different chunk: a re-upload of the same chunk (same start time) is ignored, and a new chunk
+   * whose index is already taken (e.g. the class page was reopened and counted from 0 again)
+   * gets the next free index.
+   */
+  saveAudio(sessionId: string, index: number, startedAt: number, mime: string, body: Buffer): number {
     this.mustSession(sessionId);
+    const existing = this.store.audioFor(sessionId);
+    const same = existing.find((a) => a.startedAt === startedAt);
+    if (same) return same.index;
     const dir = join(this.dataDir, 'audio', sessionId);
     mkdirSync(dir, { recursive: true });
-    const path = join(dir, `${String(index).padStart(3, '0')}.${extOf(mime)}`);
-    writeFileSync(path, body);
-    this.store.putAudio({ id: `${sessionId}-${index}`, sessionId, index, startedAt, mime, path, transcript: null });
+    let idx = existing.some((a) => a.index === index) ? this.store.nextAudioIndex(sessionId) : index;
+    for (;;) {
+      const path = join(dir, `${String(idx).padStart(3, '0')}-${startedAt}.${extOf(mime)}`);
+      writeFileSync(path, body);
+      if (this.store.insertAudio({ id: `${sessionId}-${idx}`, sessionId, index: idx, startedAt, mime, path, transcript: null })) return idx;
+      rmSync(path, { force: true });
+      idx = this.store.nextAudioIndex(sessionId);
+    }
   }
 
-  /** Delete recordings older than the retention window. Runs at start-up and every few hours. */
+  /** Next chunk index a (re)opened class page should record under. */
+  nextAudioIndex(sessionId: string): number {
+    return this.store.nextAudioIndex(sessionId);
+  }
+
+  /**
+   * Delete recordings older than the retention window. Runs at start-up and every few hours.
+   * Classes still in progress, being processed, or whose processing failed (kept so "重新整理" can
+   * use them) are left alone.
+   */
   cleanupAudio(now = Date.now()): number {
     const days = this.settings().keepAudioDays;
-    const old = this.store.audioOlderThan(now - days * 86_400_000).filter((a) => this.store.getSession(a.sessionId)?.status !== 'processing');
+    const keep = new Set<ClassSession['status']>(['live', 'processing', 'failed']);
+    const old = this.store.audioOlderThan(now - days * 86_400_000).filter((a) => {
+      const status = this.store.getSession(a.sessionId)?.status;
+      return !status || !keep.has(status);
+    });
     for (const a of old) {
       rmSync(a.path, { force: true });
       this.store.deleteAudioRow(a.id);
@@ -209,7 +247,7 @@ export class Service {
         if (c.transcript === null) {
           set('processing', `转写录音 ${i + 1}/${chunks.length}`);
           c.transcript = await this.ai.transcribe(readFileSync(c.path), c.mime);
-          this.store.putAudio(c);
+          this.store.setAudioTranscript(c.id, c.transcript);
         }
         parts.push(c.transcript);
       }
@@ -244,7 +282,7 @@ export class Service {
           .map((en) => ({ speaker: '', en })),
       };
       this.store.putReview(review);
-      this.store.addItems(itemsFrom(review, session));
+      this.store.addItems(itemsFrom(review, session, this.timeZone));
       if (s.keepAudioDays === 0) {
         for (const c of chunks) {
           rmSync(c.path, { force: true });
@@ -258,6 +296,19 @@ export class Service {
       this.processing.delete(sessionId);
     }
   }
+}
+
+/**
+ * Milliseconds between `t` and the learner's latest own line spoken before it, or null when
+ * there is none. Lines spoken after `t` (negative gaps) never count.
+ */
+export function msSinceLastSelf(selfTimes: number[], t: number): number | null {
+  let best: number | null = null;
+  for (const s of selfTimes) {
+    const d = t - s;
+    if (d >= 0 && (best === null || d < best)) best = d;
+  }
+  return best;
 }
 
 export class HttpError extends Error {
@@ -278,6 +329,7 @@ export function newItem(
   session?: ClassSession,
   ipa?: string,
   note?: string,
+  timeZone = DEFAULT_TIME_ZONE,
 ): ReviewItem {
   const now = Date.now();
   return {
@@ -287,7 +339,7 @@ export function newItem(
     zh,
     ipa,
     note,
-    source: { sessionId: session?.id, school: session?.school, date: localDate(session?.startedAt ?? now), origin },
+    source: { sessionId: session?.id, school: session?.school, date: localDate(session?.startedAt ?? now, timeZone), origin },
     correctStreak: 0,
     lapses: 0,
     due: now,
@@ -296,14 +348,14 @@ export function newItem(
   };
 }
 
-export function itemsFrom(r: SessionReview, session: ClassSession): ReviewItem[] {
+export function itemsFrom(r: SessionReview, session: ClassSession, timeZone = DEFAULT_TIME_ZONE): ReviewItem[] {
   const out: ReviewItem[] = [];
-  r.vocab.forEach((v) => out.push(newItem('word', v.en, v.zh, 'class', session, v.ipa, v.example)));
-  r.points.forEach((p) => p.examples.slice(0, 1).forEach((ex) => out.push(newItem('pattern', ex, p.detailZh, 'class', session, undefined, p.title))));
+  r.vocab.forEach((v) => out.push(newItem('word', v.en, v.zh, 'class', session, v.ipa, v.example, timeZone)));
+  r.points.forEach((p) => p.examples.slice(0, 1).forEach((ex) => out.push(newItem('pattern', ex, p.detailZh, 'class', session, undefined, p.title, timeZone))));
   r.questions.forEach((q) => {
     const a = q.answers?.[0];
-    if (a) out.push(newItem('question', a.en, `${q.zh}（用英文回答）`, 'class', session, undefined, q.en));
+    if (a) out.push(newItem('question', a.en, `${q.zh}（用英文回答）`, 'class', session, undefined, q.en, timeZone));
   });
-  r.myCorrections.forEach((c) => out.push(newItem('correction', c.better, `改正：${c.said}`, 'class', session, undefined, c.whyZh)));
+  r.myCorrections.forEach((c) => out.push(newItem('correction', c.better, `改正：${c.said}`, 'class', session, undefined, c.whyZh, timeZone)));
   return out;
 }

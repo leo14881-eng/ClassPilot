@@ -46,3 +46,4 @@ CLASSPILOT_CONFIG=./config.local.json CLASSPILOT_STATIC=./dist CLASSPILOT_DATA=.
 | openaiKey | 备用 |
 | models | 实时 / 课后整理 / 转写分别用的模型 |
 | sttProviderOptions | 转写的额外选项，例如区分说话人 `{"deepgram": {"diarize": true}}`（需要转写模型支持） |
+| timeZone | 学习者所在时区（IANA 名称），复习项日期按它算，默认 `Asia/Ho_Chi_Minh` |

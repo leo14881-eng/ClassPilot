@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { isOutOfCredits, providerOrder, ApiError } from '../src/shared/fallback';
 import { questionPriority, mentionsName } from '../src/shared/priority';
 import { dueQueue, grade, MASTERY_STREAK } from '../src/shared/schedule';
-import { formatDuration, looksLikeQuestion, parseJsonLoose, tokenize } from '../src/shared/text';
+import { formatDuration, localDate, looksLikeQuestion, parseJsonLoose, tokenize } from '../src/shared/text';
 
 test('tokenize keeps words tappable and punctuation as text', () => {
   const t = tokenize("Kevin, what's your plan?");
@@ -82,4 +82,16 @@ test('fallback: OpenRouter first, OpenAI after credits run out', () => {
   assert.ok(isOutOfCredits(new ApiError('openrouter', 403, 'Insufficient credits')));
   assert.ok(!isOutOfCredits(new ApiError('openai', 402, 'x')));
   assert.ok(!isOutOfCredits(new ApiError('openrouter', 500, 'credits')));
+});
+
+test('priority: a negative gap since the learner spoke is ignored', () => {
+  const base = { text: 'What is the answer to number three in the book today?', isQuestion: true, names: ['Kevin'], mode: 'class' as const, aiTarget: null };
+  assert.equal(questionPriority({ ...base, msSinceSelf: 3000 }), 'you');
+  assert.equal(questionPriority({ ...base, msSinceSelf: -3000 }), 'all');
+});
+
+test('localDate in a given time zone', () => {
+  const ts = Date.UTC(2026, 11, 16, 20, 0);
+  assert.equal(localDate(ts, 'Asia/Ho_Chi_Minh'), '2026-12-17');
+  assert.equal(localDate(ts, 'UTC'), '2026-12-16');
 });
