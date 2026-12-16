@@ -11,7 +11,7 @@ import { Ai } from '../src/server/ai';
 import { DEFAULT_CONFIG, type ServerConfig } from '../src/server/config';
 import { Store } from '../src/server/db';
 import { checkToken, createApp, makeToken } from '../src/server/http';
-import { accentAlike, sameAnswer, sentenceAlike, Service, soundKey, soundsAlike } from '../src/server/service';
+import { accentAlike, msSinceLastSelf, sameAnswer, sentenceAlike, Service, soundKey, soundsAlike } from '../src/server/service';
 
 const calls: { url: string; auth: string }[] = [];
 let openrouterBroke = false;
@@ -88,9 +88,11 @@ let cookie = '';
 let close: () => void = () => {};
 let store: Store;
 let service: Service;
+let dataDir = '';
 
 before(async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-'));
+  dataDir = dir;
   const staticDir = join(dir, 'static');
   mkdirSync(staticDir);
   writeFileSync(join(staticDir, 'index.html'), '<!doctype html><title>ClassPilot</title>');
@@ -582,4 +584,31 @@ test('a caption the model wrote in another language is heard again in English, o
   } finally {
     for (const k of Object.keys(sttByModel)) delete sttByModel[k];
   }
+});
+
+test('whether a question is for the learner goes by when lines were spoken, not by which analysis finished first', () => {
+  assert.equal(msSinceLastSelf([], 50_000), null);
+  assert.equal(msSinceLastSelf([10_000, 40_000], 50_000), 10_000);
+  // His own line spoken later (analysed first) does not count for an earlier question.
+  assert.equal(msSinceLastSelf([60_000], 50_000), null);
+  assert.equal(msSinceLastSelf([20_000, 60_000], 50_000), 30_000);
+});
+
+test('old recordings are cleaned up, except for classes still live, being processed, or whose processing failed', () => {
+  const old = Date.now() - 60 * 86_400_000;
+  const ids: Record<string, string> = {};
+  // 'live' last: starting a class ends any other live class.
+  for (const status of ['done', 'processing', 'failed', 'live'] as const) {
+    const s = service.createSession({ school: 'ILA', topic: 'cleanup ' + status, mode: 'class', deepReview: false });
+    store.putSession({ ...s, status, startedAt: old });
+    const dir = join(dataDir, 'audio', s.id);
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, '000.m4a');
+    writeFileSync(path, 'x');
+    store.putAudio({ id: `${s.id}-0`, sessionId: s.id, index: 0, startedAt: old, mime: 'audio/mp4', path, transcript: null });
+    ids[status] = s.id;
+  }
+  service.cleanupAudio();
+  assert.equal(store.audioFor(ids.done).length, 0);
+  for (const st of ['live', 'processing', 'failed']) assert.equal(store.audioFor(ids[st]).length, 1, st);
 });

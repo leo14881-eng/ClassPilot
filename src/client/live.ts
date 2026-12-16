@@ -494,7 +494,17 @@ export class LiveClass {
     // Wait at most 20 s for audio uploads; whatever is still going keeps uploading in the background.
     const retries = this.pendingAudio.splice(0).map((a) => api.uploadAudio(this.session.id, a.index, a.startedAt, a.blob).then(() => undefined, () => undefined));
     await Promise.race([Promise.allSettled([...this.uploads, ...retries]), new Promise((r) => setTimeout(r, 20_000))]);
-    this.session = await api.endSession(this.session.id);
+    // A dropped connection must not leave the class looking ended while it is still live on the server:
+    // retry a few times, and if it still fails the error reaches the 下课 button so it can be pressed again.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        this.session = await api.endSession(this.session.id);
+        break;
+      } catch (e) {
+        if (attempt >= 2) throw e;
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      }
+    }
     this.changed();
     return this.session;
   }

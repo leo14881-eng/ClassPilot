@@ -52,8 +52,8 @@ type Generated = Omit<SessionReview, 'sessionId' | 'createdAt' | 'transcript'>;
 
 export class Service {
   private processing = new Set<string>();
-  /** Time of the learner's last own line per session, for question priority. */
-  private lastSelf = new Map<string, number>();
+  /** Class times (line.t) of the learner's own lines per session, for question priority. */
+  private selfTimes = new Map<string, number[]>();
 
   constructor(
     private store: Store,
@@ -292,16 +292,25 @@ export class Service {
     // line answers a question just put to him, or mentions his own details.
     const isSelf = !!r.isSelf && selfPlausible(input.en, input.t, earlier, s, session.mode);
     const isQuestion = !isSelf && (r.isQuestion ?? looksLikeQuestion(input.en));
-    const last = this.lastSelf.get(sessionId);
+    // Lines are analysed in parallel and may finish in any order: compare by when each line was spoken
+    // (input.t), counting only the learner's own lines spoken before this one.
+    let selfTimes = this.selfTimes.get(sessionId);
+    if (!selfTimes) {
+      selfTimes = this.store
+        .linesFor(sessionId)
+        .filter((l) => l.kind === 'self')
+        .map((l) => l.t);
+      this.selfTimes.set(sessionId, selfTimes);
+    }
     const priority = questionPriority({
       text: input.en,
       isQuestion,
       aiTarget: r.target ?? null,
       names: nameList(s),
       mode: session.mode,
-      msSinceSelf: last === undefined ? null : input.t - last,
+      msSinceSelf: msSinceLastSelf(selfTimes, input.t),
     });
-    if (isSelf) this.lastSelf.set(sessionId, input.t);
+    if (isSelf && !selfTimes.includes(input.t)) selfTimes.push(input.t);
     const line: Line = {
       ...pending,
       zh: r.zh,
@@ -684,7 +693,12 @@ export class Service {
   /** Delete recordings older than the retention window. Runs at start-up and every few hours. */
   cleanupAudio(now = Date.now()): number {
     const days = this.settings().keepAudioDays;
-    const old = this.store.audioOlderThan(now - days * 86_400_000).filter((a) => this.store.getSession(a.sessionId)?.status !== 'processing');
+    // Keep recordings of classes still in progress, being processed, or whose processing failed ("重新整理" needs them).
+    const keep = new Set<ClassSession['status']>(['live', 'processing', 'failed']);
+    const old = this.store.audioOlderThan(now - days * 86_400_000).filter((a) => {
+      const status = this.store.getSession(a.sessionId)?.status;
+      return !status || !keep.has(status);
+    });
     for (const a of old) {
       rmSync(a.path, { force: true });
       this.store.deleteAudioRow(a.id);
@@ -995,4 +1009,17 @@ export function itemsFrom(r: SessionReview, session: ClassSession): ReviewItem[]
   });
   r.myCorrections.forEach((c) => out.push(newItem('correction', c.better, `改正：${c.said}`, 'class', session, undefined, c.whyZh)));
   return out;
+}
+
+/**
+ * Milliseconds between `t` and the learner's latest own line spoken before it, or null when there is none.
+ * Lines spoken after `t` (negative gaps, from out-of-order analysis) never count.
+ */
+export function msSinceLastSelf(selfTimes: number[], t: number): number | null {
+  let best: number | null = null;
+  for (const s of selfTimes) {
+    const d = t - s;
+    if (d >= 0 && (best === null || d < best)) best = d;
+  }
+  return best;
 }
