@@ -15,6 +15,7 @@ import { accentAlike, msSinceLastSelf, sameAnswer, sentenceAlike, Service, sound
 
 const calls: { url: string; auth: string }[] = [];
 let openrouterBroke = false;
+let openaiBroke = false;
 let brokenReview = false;
 
 function reply(content: unknown): Response {
@@ -29,6 +30,8 @@ const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => 
   const auth = String((init?.headers as Record<string, string>)?.Authorization ?? '');
   calls.push({ url, auth });
   if (url.includes('openrouter') && openrouterBroke) return new Response(JSON.stringify({ error: { message: 'Insufficient credits' } }), { status: 402 });
+  if (url.includes('api.openai.com') && openaiBroke)
+    return new Response(JSON.stringify({ error: { message: 'You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/.' } }), { status: 429 });
   if (url.endsWith('/credits')) return new Response(JSON.stringify({ data: { total_credits: 45, total_usage: 2.68 } }), { status: 200 });
   if (url.endsWith('/audio/transcriptions') && url.includes('openrouter')) sttCalls.push(JSON.parse(String(init?.body ?? '{}')));
   if (url.endsWith('/audio/transcriptions')) {
@@ -611,4 +614,30 @@ test('old recordings are cleaned up, except for classes still live, being proces
   service.cleanupAudio();
   assert.equal(store.audioFor(ids.done).length, 0);
   for (const st of ['live', 'processing', 'failed']) assert.equal(store.audioFor(ids[st]).length, 1, st);
+});
+
+test('one "out of credits" from OpenRouter is not a permanent switch: retried after 10 minutes, and whenever OpenAI is empty too', async () => {
+  // OpenRouter refuses once -> OpenAI for now.
+  openrouterBroke = true;
+  assert.equal((await api('POST', 'ask', { question: 'hello?' })).status, 200);
+  openrouterBroke = false;
+  assert.equal((await api('GET', 'status')).data.active, 'openai');
+  // OpenAI has no balance (as on 2026-12-25): OpenRouter is tried again at once and the switch is undone.
+  openaiBroke = true;
+  calls.length = 0;
+  const a = await api('POST', 'ask', { question: 'hello again?' });
+  assert.equal(a.status, 200);
+  assert.ok(calls.some((c) => c.url.includes('openrouter')));
+  assert.equal((await api('GET', 'status')).data.active, 'openrouter');
+  // Both empty: a plain Chinese message, not the raw provider text.
+  openrouterBroke = true;
+  const both = await api('POST', 'ask', { question: 'and now?' });
+  assert.equal(both.status >= 400, true);
+  assert.match(both.data.error, /余额不足/);
+  assert.doesNotMatch(both.data.error, /platform\.openai\.com/);
+  openrouterBroke = false;
+  openaiBroke = false;
+  // The switch also ends by itself after 10 minutes.
+  store.kvSet('openrouterExhaustedAt', Date.now() - 11 * 60_000);
+  assert.equal((await api('GET', 'status')).data.active, 'openrouter');
 });

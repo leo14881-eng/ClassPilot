@@ -2,7 +2,7 @@
 // OpenRouter is tried first; when its balance is used up it is marked exhausted (stored in kv)
 // and calls move to the OpenAI key.
 
-import { ApiError, isOutOfCredits, providerOrder, type ProviderName } from '../shared/fallback';
+import { ApiError, isOpenaiOutOfCredits, isOutOfCredits, OPENROUTER_RETRY_MS, providerOrder, type ProviderName } from '../shared/fallback';
 import type { ProviderStatus } from '../shared/settings';
 import { parseJsonLoose } from '../shared/text';
 import type { ServerConfig } from './config';
@@ -21,7 +21,9 @@ export const ENDPOINT: Record<ProviderName, string> = {
   openai: 'https://api.openai.com/v1',
 };
 
-const EXHAUSTED_KEY = 'openrouterExhausted';
+// When OpenRouter last said "out of credits". Only a time, not a permanent switch: on 2026-12-25 one refused request
+// moved every call to OpenAI (which had no balance) for good while OpenRouter still had $37.
+const EXHAUSTED_KEY = 'openrouterExhaustedAt';
 
 export class Ai {
   constructor(
@@ -34,13 +36,15 @@ export class Ai {
     return p === 'openrouter' ? this.cfg.openrouterKey : this.cfg.openaiKey;
   }
 
+  /** OpenRouter refused for lack of credits within the last 10 minutes: skip it for now, then try it again. */
   get exhausted(): boolean {
-    return this.store.kvGet<boolean>(EXHAUSTED_KEY) === true;
+    const at = this.store.kvGet<number>(EXHAUSTED_KEY);
+    return typeof at === 'number' && at > 0 && Date.now() - at < OPENROUTER_RETRY_MS;
   }
 
   /** Clear the exhausted flag (e.g. after topping up OpenRouter). */
   resetExhausted(): void {
-    this.store.kvSet(EXHAUSTED_KEY, false);
+    this.store.kvSet(EXHAUSTED_KEY, 0);
   }
 
   headers(p: ProviderName, json = true): Record<string, string> {
@@ -66,6 +70,7 @@ export class Ai {
   async withProviders<T>(call: (p: ProviderName) => Promise<T>): Promise<T> {
     const order = providerOrder({ openrouter: this.cfg.openrouterKey, openai: this.cfg.openaiKey }, this.exhausted);
     if (order.length === 0) throw new Error('服务器还没有配置 API Key');
+    const skippedOpenrouter = !!this.cfg.openrouterKey && !order.includes('openrouter');
     let last: unknown;
     for (const p of order) {
       try {
@@ -73,14 +78,31 @@ export class Ai {
       } catch (err) {
         last = err;
         if (isOutOfCredits(err)) {
-          this.store.kvSet(EXHAUSTED_KEY, true);
-          console.warn('[ai] OpenRouter balance used up, switching to OpenAI');
+          this.store.kvSet(EXHAUSTED_KEY, Date.now());
+          console.warn('[ai] OpenRouter refused for credits, using OpenAI for 10 minutes:', err instanceof Error ? err.message : err);
           continue;
         }
-        throw err;
+        if (isOpenaiOutOfCredits(err) && skippedOpenrouter) break; // OpenAI is empty too: try OpenRouter after all
+        throw this.friendly(err);
       }
     }
-    throw last;
+    if (skippedOpenrouter && isOpenaiOutOfCredits(last)) {
+      try {
+        const r = await call('openrouter');
+        this.resetExhausted();
+        return r;
+      } catch (err) {
+        last = err;
+      }
+    }
+    throw this.friendly(last);
+  }
+
+  /** Out-of-credits errors in plain Chinese (the raw provider text was shown in class). */
+  private friendly(err: unknown): unknown {
+    if (isOpenaiOutOfCredits(err) || isOutOfCredits(err))
+      return new ApiError((err as ApiError).provider, (err as ApiError).status, 'AI 账户余额不足：OpenRouter 和 OpenAI 现在都用不了，请给 OpenRouter 充值');
+    return err;
   }
 
   private model(p: ProviderName, purpose: Purpose): string {
