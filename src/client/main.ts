@@ -86,9 +86,12 @@ function route(): void {
       replace(app, s.el);
       break;
     }
-    case 'settings':
-      replace(app, settingsScreen());
+    case 'settings': {
+      const s = settingsScreen();
+      dispose = s.dispose;
+      replace(app, s.el);
       break;
+    }
     case 'ask': {
       const s = askScreen();
       dispose = s.dispose;

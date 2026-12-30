@@ -1,7 +1,8 @@
 // Review: list of classes, one class's review material, and a simple practice queue
 // (Chinese prompt -> type or say the English -> checked automatically -> answer shown; wrong = retest; 3 right in a row = mastered).
 
-import type { ClassSession, ReviewItem, SessionReview } from '../../../shared/types';
+import { matchVoices } from '../../voicematch';
+import type { ClassSession, Line, ReviewItem, SessionReview } from '../../../shared/types';
 import { api } from '../../api';
 import { speak } from '../../device';
 import { classMarkdown, classMarkdownName } from '../../../shared/markdown';
@@ -232,9 +233,10 @@ export function reviewDetailScreen(id: string): { el: HTMLElement; dispose: () =
         ['points', '要点'],
         ['dialogues', '对话'],
         ['transcript', '完整记录'],
+        ['who', '谁说的'],
       ];
       replace(tabs, ...defs.map(([k, label]) => h('button', { 'aria-pressed': String(tab === k), onClick: () => ((tab = k), paintTab()) }, label)));
-      replace(content, ...tabContent(tab, review, lines.map((l) => l.en)));
+      replace(content, ...(tab === 'who' ? whoTab(id, lines, () => void load()) : tabContent(tab, review, lines.map((l) => l.en))));
     };
     paintTab();
     const failed = session.status === 'failed';
@@ -279,7 +281,29 @@ export function reviewDetailScreen(id: string): { el: HTMLElement; dispose: () =
           toast(e instanceof Error ? e.message : String(e));
         }
       });
-      replace(recSlot, h('div', { class: 'small muted' }, '课后整理用的是实时字幕。录音存在你手机上没有上传（省流量）；想用录音整理得更完整，连 Wi-Fi 后点下面：'), btn);
+      const who = h('button', { class: 'btn' }, '用录音认出哪句是我说的（不耗流量）') as HTMLButtonElement;
+      who.addEventListener('click', async () => {
+        who.disabled = true;
+        try {
+          const vp = await api.voicePrint();
+          if (!vp) {
+            toast('先录一次你的声音：设置 → 我的声音');
+            who.disabled = false;
+            return;
+          }
+          const verdicts = await matchVoices(session, lines, chunks, vp, (i, n) => (who.textContent = `正在听录音 ${i + 1}/${n}…`));
+          const mine = Object.values(verdicts).filter((v) => v === 'me').length;
+          await api.setVoice(id, verdicts);
+          toast(mine ? `认出 ${mine} 句是你说的，可以在“谁说的”里改` : '没有认出你的声音，可以在“谁说的”里手动标');
+          tab = 'who';
+          void load();
+        } catch (e) {
+          who.disabled = false;
+          who.textContent = '没有成功，点我重试';
+          toast(e instanceof Error ? e.message : String(e));
+        }
+      });
+      replace(recSlot, who, h('div', { class: 'small muted' }, '课后整理用的是实时字幕。录音存在你手机上没有上传（省流量）；想用录音整理得更完整，连 Wi-Fi 后点下面：'), btn);
     });
     const importSlot =
       session.status === 'live'
@@ -309,6 +333,24 @@ export function reviewDetailScreen(id: string): { el: HTMLElement; dispose: () =
   void load().catch((e: Error) => replace(body, h('div', { class: 'err' }, e.message)));
 
   return { el: h('div', { class: 'page' }, h('div', { class: 'row' }, h('button', { class: 'btn icon', 'aria-label': '返回', onClick: () => go('review') }, icon('back')), title), body), dispose: () => window.clearTimeout(poll) };
+}
+
+/** Every caption with who said it; one tap corrects a wrong guess. */
+function whoTab(id: string, lines: Line[], reload: () => void): (Node | null)[] {
+  const said = lines.filter((l) => l.en);
+  if (!said.length) return [h('div', { class: 'muted' }, '没有字幕')];
+  return [
+    h('div', { class: 'small muted' }, '标着“我”的是你说的。标错了点右边改，改完再“一键复制 MD”。'),
+    ...said.map((l) => {
+      const mine = l.kind === 'self';
+      const b = h('button', { class: 'btn', style: 'flex:none;width:auto;height:44px;padding:0 12px' }, mine ? '不是我' : '是我') as HTMLButtonElement;
+      b.addEventListener('click', () => {
+        b.disabled = true;
+        api.setVoice(id, { [l.id]: mine ? 'other' : 'me' }, true).then(reload, (e: Error) => ((b.disabled = false), toast(e.message)));
+      });
+      return h('div', { class: 'row', style: 'align-items:flex-start' }, h('div', { class: 'en', style: 'flex:1;min-width:0' }, mine ? h('span', { class: 'badge you' }, '我') : null, mine ? ' ' : null, l.en), b);
+    }),
+  ];
 }
 
 function tabContent(tab: string, r: SessionReview | null, liveLines: string[]): (Node | null)[] {

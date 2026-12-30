@@ -1,6 +1,8 @@
 // Settings the user edits in the app (stored on the server). API keys and the passcode are NOT here:
 // they live only in the server config file (see src/server/config.ts).
 
+import type { School } from './types';
+
 export interface Profile {
   name: string;
   aliases: string;
@@ -16,7 +18,7 @@ export interface UserSettings {
   /** Days to keep full class recordings on the server. 0 = delete right after processing. */
   keepAudioDays: number;
   recordAudio: boolean;
-  lastSchool: 'ILA' | 'WSE';
+  lastSchool: School;
 }
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {

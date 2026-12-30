@@ -34,6 +34,8 @@ async function tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBReq
     const r = fn(t.objectStore(STORE));
     t.oncomplete = () => resolve(r ? (r as IDBRequest<T>).result : undefined);
     t.onerror = () => reject(t.error);
+    // Storage full ends the transaction with "abort", not "error": without this a recording was lost silently.
+    t.onabort = () => reject(t.error ?? new Error('手机存储空间不够'));
   }).finally(() => db.close());
 }
 

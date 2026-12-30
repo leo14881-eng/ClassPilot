@@ -65,11 +65,13 @@ export class ChunkRecorder {
 
   async stop(): Promise<void> {
     this.pause();
-    // Give the last chunk's dataavailable event a moment to fire.
-    await new Promise((r) => setTimeout(r, 300));
+    // Wait for the last chunk (at most 3 s): its data arrives a moment after the recorder stops.
+    await Promise.race([this.finishing, new Promise((r) => setTimeout(r, 3000))]);
     if (this.ownStream) this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
   }
+
+  private finishing: Promise<void> = Promise.resolve();
 
   private next(): void {
     if (!this.stream || !this.active) return;
@@ -86,17 +88,21 @@ export class ChunkRecorder {
     this.chunkStart = Date.now();
     const startedAt = this.chunkStart;
     rec.ondataavailable = (e) => e.data.size && parts.push(e.data);
+    let finished: () => void = () => {};
+    this.finishing = new Promise((r) => (finished = r));
     rec.onstop = () => {
       if (parts.length) {
         const mime = rec.mimeType || this.mime || 'audio/mp4';
         this.onChunk(new Blob(parts, { type: mime }), index, startedAt, mime);
       }
+      finished();
       // Only the current recorder starts the next chunk (a stopped old one must not start a second chain).
       if (this.active && this.rec === rec) this.next();
     };
     try {
       rec.start();
     } catch {
+      finished();
       return; // the stream died between the check and start: switchStream will start again
     }
     this.rec = rec;

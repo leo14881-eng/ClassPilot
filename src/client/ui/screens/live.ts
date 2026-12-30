@@ -50,7 +50,7 @@ export function liveScreen(id: string): { el: HTMLElement; dispose: () => void }
     tapWhy.textContent = live.needTap
       ? '刚才手机锁屏或切到了别的 App，苹果要求点一下才能重新打开麦克风'
       : '已经在听了。但手机 30 秒后会自动锁屏，锁屏就听不到了——点一下屏幕任意位置就能保持常亮';
-    note.textContent = [live.recordingNote, `本节已用流量约 ${(live.bytesUp / 1048576).toFixed(1)} MB`, live.error].filter(Boolean).join(' · ');
+    note.textContent = [live.recordingNote, `本节已用流量约 ${(live.bytesUp / 1048576).toFixed(1)} MB`, live.netTrouble ? '网络不好，正在重试' : '', live.error].filter(Boolean).join(' · ');
     note.className = live.error ? 'err' : 'small muted';
     note.style.padding = '0 16px';
     const lines = live.lines.slice(-VISIBLE);

@@ -116,6 +116,22 @@ const [base, passcode] = process.argv.slice(2);
   console.log('4. on another page: captions after', s, 's');
   if (s === null) problems.push('4. no captions after returning to another page of the app');
 
+  // 5. Weak signal: the caption requests fail for a while, then work. The sentences must still appear.
+  await p.evaluate((id) => (location.hash = '#/live/' + id), id);
+  await p.waitForTimeout(1500);
+  const shown = () => p.evaluate(() => document.querySelectorAll('.stream .utt, .stream .q').length);
+  const saved = () => p.evaluate(async (id) => (await (await fetch('/api/sessions/' + id)).json()).lines.length, id);
+  let failed = 0;
+  await p.route('**/api/stt*', (r) => (failed++, r.abort()));
+  await p.waitForTimeout(7000);
+  const before = await saved();
+  await p.unroute('**/api/stt*');
+  await p.waitForTimeout(15000);
+  const lost = await p.evaluate(() => document.body.innerText.includes('这句没识别出来'));
+  console.log(`5. ${failed} failed requests; lines saved ${before} -> ${await saved()}, on screen ${await shown()}`);
+  if (!failed) problems.push('5. no caption request was made while the signal was weak');
+  if ((await saved()) <= before || lost) problems.push('5. sentences were lost after a weak signal');
+
   if (errors.length) problems.push('page errors: ' + errors.join(' | '));
   await b.close();
   if (problems.length) {

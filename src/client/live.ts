@@ -54,6 +54,7 @@ export class LiveClass {
   private pausedMs = 0;
   private pausedAt = 0;
   private uploads: Promise<void>[] = [];
+  private saving: Promise<void>[] = [];
   private pendingAudio: { index: number; startedAt: number; blob: Blob }[] = [];
 
   constructor(
@@ -93,7 +94,12 @@ export class LiveClass {
       // Chunk number = seconds since the class started, so re-entering a class never overwrites earlier audio.
       this.recorder = new ChunkRecorder((blob, _index, startedAt) => {
         const index = Math.max(0, Math.floor((startedAt - this.session.startedAt) / 1000));
-        saveChunk(this.session.id, index, startedAt, blob).catch(() => this.upload(index, startedAt, blob));
+        this.saving.push(
+          saveChunk(this.session.id, index, startedAt, blob).catch(() => {
+            this.recordingNote = '手机存不下录音，改为上传到服务器';
+            this.upload(index, startedAt, blob);
+          }),
+        );
       });
       try {
         await this.recorder.start(this.mic ?? undefined);
@@ -377,6 +383,33 @@ export class LiveClass {
     this.interim = '';
   }
 
+  /**
+   * Weak signal in the classroom used to lose the sentence for good. Try again for about a minute (sooner once
+   * 下课 is pressed). Mistakes that a retry cannot fix (not signed in, bad request) fail at once.
+   */
+  private async withRetry<T>(job: () => Promise<T>, waits = [1500, 4000, 10_000, 20_000, 30_000]): Promise<T> {
+    for (let i = 0; ; i++) {
+      try {
+        const r = await job();
+        if (this.netTrouble) {
+          this.netTrouble = false;
+          this.changed();
+        }
+        return r;
+      } catch (e) {
+        const again = !(e instanceof ApiFail) || e.status === 0 || e.status === 408 || e.status === 429 || e.status >= 500;
+        if (!again || i >= waits.length) throw e;
+        if (!this.netTrouble) {
+          this.netTrouble = true;
+          this.changed();
+        }
+        await new Promise((r) => setTimeout(r, this.ended ? Math.min(1500, waits[i]) : waits[i]));
+      }
+    }
+  }
+  /** A sentence is being sent again (shown on the class screen). */
+  netTrouble = false;
+
   /** One spoken sentence: reserve its place in the captions now, transcribe (at most 3 at a time), then analyse. */
   private addSegment(blob: Blob, startedAt: number): void {
     // The app itself is talking (reading an answer aloud, conversation practice): not class speech.
@@ -388,8 +421,9 @@ export class LiveClass {
     let done: () => void = () => {};
     this.sttPending.push(new Promise<void>((r) => (done = r)));
     this.sttQueue.push(async () => {
+      let analysing: Promise<void> = Promise.resolve();
       try {
-        const text = (await api.stt(blob, 'en', { live: true })).text.trim();
+        const text = (await this.withRetry(() => api.stt(blob, 'en', { live: true, sessionId: this.session.id, lineId: line.id }))).text.trim();
         if (!text) {
           this.lines = this.lines.filter((l) => l !== line);
           this.changed();
@@ -397,13 +431,17 @@ export class LiveClass {
         }
         line.en = text;
         this.changed();
-        this.analyze(line);
+        // Pending until it is saved on the server, so 下课 waits for the last sentences.
+        analysing = this.analyze(line);
       } catch (e) {
-        this.lines = this.lines.filter((l) => l !== line);
+        // Leave a mark instead of dropping it silently: the learner knows the recording has this sentence.
+        line.kind = 'lecture';
+        line.zh = '（网络不好，这句没识别出来；录音里还有）';
+        this.netTrouble = false;
         this.error = e instanceof Error ? e.message : String(e);
         this.changed();
       } finally {
-        done();
+        void analysing.finally(done);
       }
     });
     this.pump();
@@ -486,6 +524,7 @@ export class LiveClass {
     // Let the last sentences finish transcribing (at most 10 s).
     await Promise.race([Promise.allSettled(this.sttPending), new Promise((r) => setTimeout(r, 10_000))]);
     await this.recorder?.stop();
+    await Promise.race([Promise.allSettled(this.saving), new Promise((r) => setTimeout(r, 5000))]);
     if (this.mic) {
       this.mic = null;
       releaseMic();
@@ -509,16 +548,17 @@ export class LiveClass {
     return this.session;
   }
 
-  private analyze(line: Line): void {
-    api
-      .analyze(this.session.id, { id: line.id, t: line.t, en: line.en })
+  private analyze(line: Line): Promise<void> {
+    return this.withRetry(() => api.analyze(this.session.id, { id: line.id, t: line.t, en: line.en }), [1500, 5000, 15_000])
       .then((updated) => {
         this.error = '';
         this.replace(updated);
       })
       .catch((e: unknown) => {
         this.error = e instanceof Error ? e.message : String(e);
+        this.netTrouble = false;
         if (e instanceof ApiFail && e.extra && typeof e.extra === 'object') this.replace(e.extra as Line);
+        else line.kind = 'lecture'; // keep the English; do not show “翻译中…” forever
         this.changed();
       });
   }

@@ -11,6 +11,7 @@ import { Ai } from '../src/server/ai';
 import { DEFAULT_CONFIG, type ServerConfig } from '../src/server/config';
 import { Store } from '../src/server/db';
 import { checkToken, createApp, makeToken } from '../src/server/http';
+import { speak, wav } from './voices';
 import { accentAlike, msSinceLastSelf, sameAnswer, sentenceAlike, Service, soundKey, soundsAlike } from '../src/server/service';
 
 const calls: { url: string; auth: string }[] = [];
@@ -640,4 +641,55 @@ test('one "out of credits" from OpenRouter is not a permanent switch: retried af
   // The switch also ends by itself after 10 minutes.
   store.kvSet('openrouterExhaustedAt', Date.now() - 11 * 60_000);
   assert.equal((await api('GET', 'status')).data.active, 'openrouter');
+});
+
+test('the learner is told apart by voice in class; a hand correction stays', async () => {
+  assert.equal((await api('GET', 'voiceprint')).data, null);
+  assert.equal((await api('POST', 'voiceprint', wav(1, 16_000, speak(120, 1, 3, 1)))).status, 400);
+  const en = await api('POST', 'voiceprint', wav(1, 12_000, speak(120, 1, 30, 1)));
+  assert.equal(en.status, 200);
+  assert.deepEqual(Object.keys(en.data).sort(), ['createdAt', 'seconds'], 'the voice model is not echoed back');
+  const s = (await api('POST', 'sessions', { school: 'ENG', topic: 'Freetalk', mode: 'class', deepReview: false })).data;
+  assert.equal(s.school, 'ENG');
+  for (let i = 0; i < 30; i++) {
+    const clip = i % 6 === 2 ? speak(120, 1, 3, 100 + i) : speak(210, 1.17, 3, 200 + i);
+    await api('POST', `stt?lang=en&live=1&session=${s.id}&line=v${i}`, wav(7, 12_000, clip));
+    await api('POST', `sessions/${s.id}/lines`, { id: `v${i}`, t: i * 5000, en: i % 6 === 2 ? 'What is hard for you in English?' : 'Look at the picture.' });
+  }
+  const lines = (await api('GET', `sessions/${s.id}`)).data.lines as { id: string; kind: string; voice?: string }[];
+  const mine = lines.filter((_, i) => i % 6 === 2);
+  assert.ok(mine.filter((l) => l.kind === 'self').length >= 3, 'his own question is his, not a question to him');
+  assert.equal(lines.filter((l, i) => i % 6 !== 2 && l.voice === 'me').length, 0);
+  await api('POST', `sessions/${s.id}/voice`, { verdicts: { v0: 'me' }, manual: true });
+  await api('POST', `sessions/${s.id}/voice`, { verdicts: { v0: 'other' } });
+  assert.equal((await api('GET', `sessions/${s.id}`)).data.lines[0].kind, 'self');
+  assert.ok(!JSON.stringify((await api('GET', 'export')).data).includes('"model"'), 'the voice is not in the backup');
+  await api('POST', `sessions/${s.id}/end`);
+  await api('DELETE', 'voiceprint');
+  assert.equal((await api('GET', 'voiceprint')).data, null);
+});
+
+test('a class deleted while it is being processed stays deleted', async () => {
+  let go: () => void = () => {};
+  const gate = new Promise<void>((r) => (go = r));
+  const st = new Store(':memory:');
+  const slow = { chatJson: async () => (await gate, { summaryZh: 'x' }) } as unknown as Ai;
+  const svc = new Service(st, slow, mkdtempSync(join(tmpdir(), 'cp-del-')), 1e6);
+  const make = (id: string) => {
+    const c = svc.createSession({ school: 'WSE', topic: '', mode: 'class', deepReview: true });
+    st.putLine({ id, sessionId: c.id, t: 1, en: 'Hello, my name is Kevin.', kind: 'lecture', priority: null });
+    svc.endSession(c.id);
+    return c.id;
+  };
+  const [a, b] = [make('d1'), make('d2')];
+  const running = [svc.processClass(a), svc.processClass(b)];
+  svc.deleteSession(a);
+  svc.deleteSession(b);
+  svc.purgeSession(b);
+  go();
+  await Promise.all(running);
+  assert.equal(st.listSessions().length, 0);
+  assert.ok(st.getSession(a)?.deletedAt);
+  assert.equal(st.getSession(b), undefined);
+  assert.equal(st.getReview(b), undefined);
 });

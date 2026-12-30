@@ -8,6 +8,8 @@ import { dayNumber, daysLeft, isTestDay, levelEstimate, PASS_SCORE, phaseOf, sce
 import { grade } from '../shared/schedule';
 import { mergeUserSettings, nameList, type UserSettings } from '../shared/settings';
 import { collapseLoops, localDate, looksLikeQuestion, normalizeWord, uid } from '../shared/text';
+import { enrol, VoiceSession, wavToPcm, type Verdict, type VoicePrint } from '../shared/voiceprint';
+import { schoolOf } from '../shared/types';
 import type { Answer, ClassSession, Line, PlanDay, PlanWord, ReviewItem, Score, SessionReview, WordInfo } from '../shared/types';
 import { extOf, type Ai } from './ai';
 import { splitRecording } from './audiofile';
@@ -178,7 +180,7 @@ export class Service {
     }
     const s: ClassSession = {
       id: input.id,
-      school: input.school === 'WSE' ? 'WSE' : 'ILA',
+      school: schoolOf(input.school),
       topic: '（从手机录音恢复）',
       mode: 'class',
       deepReview: true,
@@ -218,7 +220,7 @@ export class Service {
       const startedAt = split.recordedAt ?? (input.fileTime && input.fileTime > 0 ? input.fileTime - ms : Date.now() - ms);
       s = {
         id: uid('c'),
-        school: input.school === 'WSE' ? 'WSE' : 'ILA',
+        school: schoolOf(input.school),
         topic: String(input.topic ?? '').slice(0, 200),
         mode: 'class',
         deepReview: true,
@@ -266,6 +268,67 @@ export class Service {
     return s;
   }
 
+  // ---------- whose voice ----------
+  /** Voice features of the class in progress (memory only; never written to disk). */
+  private voices = new Map<string, VoiceSession>();
+
+  voicePrint(): VoicePrint | null {
+    const v = this.store.kvGet<VoicePrint | null>('voiceprint');
+    return v?.version === 1 ? v : null;
+  }
+
+  /** Learn the learner's voice from a ~30 s recording. Only the numbers describing the voice are kept, not the audio. */
+  enrolVoice(audio: Buffer): { seconds: number; createdAt: number } {
+    let v: VoicePrint;
+    try {
+      v = enrol(wavToPcm(audio));
+    } catch (e) {
+      throw new HttpError(400, e instanceof Error ? e.message : String(e));
+    }
+    this.store.kvSet('voiceprint', v);
+    this.voices.clear();
+    return { seconds: v.seconds, createdAt: v.createdAt };
+  }
+
+  forgetVoice(): void {
+    this.store.kvSet('voiceprint', null);
+    this.voices.clear();
+  }
+
+  /** One live sentence heard: compare its voice. Must never get in the way of the captions. */
+  private hearVoice(sessionId: string, lineId: string, audio: Buffer): void {
+    try {
+      let vs = this.voices.get(sessionId);
+      if (!vs) {
+        const vp = this.voicePrint();
+        if (!vp || this.store.getSession(sessionId)?.status !== 'live') return;
+        this.voices.clear(); // one class at a time
+        vs = new VoiceSession(vp);
+        this.voices.set(sessionId, vs);
+      }
+      // The comparison got better: look again at the sentences already judged.
+      if (vs.add(lineId, wavToPcm(audio))) this.applyVoice(sessionId, Object.fromEntries(vs.ids().map((id) => [id, vs.verdict(id)])));
+    } catch (e) {
+      console.warn('[voice]', e instanceof Error ? e.message : e);
+    }
+  }
+
+  /** Mark saved lines as the learner's or somebody else's. Lines he corrected by hand are left alone. */
+  applyVoice(sessionId: string, verdicts: Record<string, Verdict>, manual = false): number {
+    let changed = 0;
+    for (const l of this.store.linesFor(sessionId)) {
+      const v = verdicts[l.id];
+      if ((v !== 'me' && v !== 'other') || l.kind === 'pending' || !l.en || (l.voiceManual && !manual)) continue;
+      const next = withVoice(l, v);
+      if (manual) next.voiceManual = true;
+      if (next.kind === l.kind && next.voice === l.voice && next.voiceManual === l.voiceManual) continue;
+      this.store.putLine(next);
+      changed++;
+    }
+    if (changed) this.selfTimes.delete(sessionId);
+    return changed;
+  }
+
   // ---------- live ----------
   async analyzeUtterance(sessionId: string, input: { id: string; t: number; en: string }): Promise<Line> {
     const session = this.mustSession(sessionId);
@@ -290,7 +353,9 @@ export class Service {
     }
     // The AI alone over-tags first-person sentences ("I was the only one…") as the learner. Accept it only when the
     // line answers a question just put to him, or mentions his own details.
-    const isSelf = !!r.isSelf && selfPlausible(input.en, input.t, earlier, s, session.mode);
+    // When the voice itself is clear it decides; otherwise fall back to the words.
+    const heard = this.voices.get(sessionId)?.verdict(input.id) ?? 'unsure';
+    const isSelf = heard === 'me' || (heard !== 'other' && !!r.isSelf && selfPlausible(input.en, input.t, earlier, s, session.mode));
     const isQuestion = !isSelf && (r.isQuestion ?? looksLikeQuestion(input.en));
     // Lines are analysed in parallel and may finish in any order: compare by when each line was spoken
     // (input.t), counting only the learner's own lines spoken before this one.
@@ -315,6 +380,7 @@ export class Service {
       ...pending,
       zh: r.zh,
       kind: isSelf ? 'self' : isQuestion ? 'question' : 'lecture',
+      ...(heard === 'unsure' ? {} : { voice: heard }),
       priority: r.target === 'other' && priority === 'all' ? 'other' : priority,
       questionZh: isQuestion ? r.questionZh : undefined,
       answers: isQuestion ? englishOnly(r.answers).slice(0, 2) : undefined,
@@ -530,8 +596,9 @@ export class Service {
    * A few seconds of the learner speaking. Practice answers in English are transcribed by two models in parallel
    * (`alts` = the second model's text when different), so one recognizer's mistake does not fail a correct answer.
    */
-  async speechToText(audio: Buffer, mime: string, language: 'en' | 'zh', opts: { live?: boolean; second?: boolean; info?: string; model?: string } = {}): Promise<{ text: string; alts: string[] }> {
+  async speechToText(audio: Buffer, mime: string, language: 'en' | 'zh', opts: { live?: boolean; second?: boolean; info?: string; model?: string; sessionId?: string; lineId?: string } = {}): Promise<{ text: string; alts: string[] }> {
     if (audio.length < 1000) return { text: '', alts: [] };
+    if (opts.live && opts.sessionId && opts.lineId) this.hearVoice(opts.sessionId, opts.lineId, audio);
     const t0 = Date.now();
     const model = opts.model && /^(or|oa):[\w./-]{2,80}$/.test(opts.model) ? opts.model : undefined;
     const use = language === 'zh' ? 'zh' : 'en';
@@ -714,13 +781,18 @@ export class Service {
 
   async processClass(sessionId: string): Promise<void> {
     if (this.processing.has(sessionId)) return;
-    this.processing.add(sessionId);
     const session = this.store.getSession(sessionId);
     if (!session) return;
+    this.processing.add(sessionId);
+    this.voices.delete(sessionId);
+    // Always change the current record: writing back the copy read at the start brought a class deleted
+    // meanwhile back from the bin.
     const set = (status: ClassSession['status'], note?: string) => {
-      session.status = status;
-      session.statusNote = note;
-      this.store.putSession(session);
+      const cur = this.store.getSession(sessionId);
+      if (!cur) return;
+      cur.status = status;
+      cur.statusNote = note;
+      this.store.putSession(cur);
     };
     try {
       const chunks = this.store.audioFor(sessionId);
@@ -762,6 +834,7 @@ export class Service {
           .filter((x) => x.trim())
           .map((en) => ({ speaker: '', en })),
       };
+      if (!this.store.getSession(sessionId)) return; // deleted for good meanwhile
       this.store.putReview(review);
       // A class deleted while it was still being processed keeps its new items in the bin too.
       if (this.store.getSession(sessionId)?.deletedAt) {
@@ -783,6 +856,13 @@ export class Service {
       this.processing.delete(sessionId);
     }
   }
+}
+
+/** The same line once it is known whether the learner said it. */
+export function withVoice(l: Line, v: 'me' | 'other'): Line {
+  if (v === 'me') return { ...l, voice: v, kind: 'self', priority: null, questionZh: undefined, answers: undefined };
+  if (l.kind !== 'self') return { ...l, voice: v };
+  return looksLikeQuestion(l.en) ? { ...l, voice: v, kind: 'question', priority: 'all' } : { ...l, voice: v, kind: 'lecture', priority: null };
 }
 
 const CJK = /[\u3400-\u9fff\uf900-\ufaff]/;

@@ -34,7 +34,7 @@ const [base, passcode, wav] = process.argv.slice(2);
   await p.evaluate((id) => (location.hash = '#/review/' + id), s.id);
   await p.waitForFunction(() => !document.body.innerText.includes('正在整理'), null, { timeout: 60000 }).catch(() => {});
   await check('class review');
-  for (const tab of ['生词', '纠错', '要点', '对话', '完整记录', '问题']) {
+  for (const tab of ['生词', '纠错', '要点', '对话', '完整记录', '谁说的', '问题']) {
     const btn = p.locator('.tabs button', { hasText: tab }).first();
     if (!(await btn.count())) {
       problems.push(`class review: tab ${tab} missing (page did not render)`);

@@ -4,6 +4,7 @@
 import { audioInfo } from './voice';
 import { normalizeReview } from '../shared/review';
 import type { ProviderStatus, UserSettings } from '../shared/settings';
+import type { VoicePrint } from '../shared/voiceprint';
 import type { ClassSession, Line, ReviewItem, SessionReview, WordInfo, Answer, PlanWord, Score } from '../shared/types';
 
 export class ApiFail extends Error {
@@ -21,20 +22,28 @@ export function setUnauthorizedHandler(fn: () => void): void {
   onUnauthorized = fn;
 }
 
-async function call<T>(method: string, path: string, body?: unknown, init: RequestInit = {}): Promise<T> {
+/** `timeoutMs`: give up on a request that hangs (weak mobile signal), so it can be tried again. */
+async function call<T>(method: string, path: string, body?: unknown, init: RequestInit = {}, timeoutMs = 0): Promise<T> {
   let res: Response;
+  const stop = timeoutMs ? new AbortController() : null;
+  const timer = stop ? window.setTimeout(() => stop.abort(), timeoutMs) : undefined;
   try {
     res = await fetch(`api/${path}`, {
       method,
       credentials: 'same-origin',
       headers: body !== undefined && !(body instanceof Blob) ? { 'Content-Type': 'application/json' } : undefined,
       body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
+      ...(stop ? { signal: stop.signal } : {}),
       ...init,
     });
   } catch {
+    window.clearTimeout(timer);
     throw new ApiFail(0, '网络连不上服务器，请检查网络');
   }
-  const data = await res.json().catch(() => ({}));
+  const data = await res.json().catch(() => (res.ok ? null : {}));
+  window.clearTimeout(timer);
+  // The connection dropped in the middle of the answer: an error to try again, not an empty answer.
+  if (data === null && stop?.signal.aborted) throw new ApiFail(0, '网络连不上服务器，请检查网络');
   if (!res.ok) {
     if (res.status === 401 && path !== 'login') onUnauthorized();
     throw new ApiFail(res.status, (data as { error?: string }).error ?? `出错了（${res.status}）`, (data as { extra?: unknown }).extra);
@@ -95,7 +104,12 @@ export const api = {
   purgeSession: (id: string) => call<{ ok: boolean }>('POST', `sessions/${id}/purge`),
   bin: () => call<ClassSession[]>('GET', 'sessions/bin'),
   reprocess: (id: string) => call<ClassSession>('POST', `sessions/${id}/process`),
-  analyze: (sessionId: string, line: { id: string; t: number; en: string }) => call<Line>('POST', `sessions/${sessionId}/lines`, line),
+  analyze: (sessionId: string, line: { id: string; t: number; en: string }) => call<Line>('POST', `sessions/${sessionId}/lines`, line, {}, 45_000),
+  /** Who said which line: from comparing a recording on this phone, or corrected by hand (`manual`). */
+  setVoice: (sessionId: string, verdicts: Record<string, 'me' | 'other' | 'unsure'>, manual = false) => call<{ changed: number }>('POST', `sessions/${sessionId}/voice`, { verdicts, manual }),
+  voicePrint: () => call<VoicePrint | null>('GET', 'voiceprint'),
+  enrolVoice: (blob: Blob) => call<{ seconds: number; createdAt: number }>('POST', 'voiceprint', blob, { headers: { 'Content-Type': 'audio/wav' } }, 60_000),
+  forgetVoice: () => call<{ ok: boolean }>('DELETE', 'voiceprint'),
   uploadAudio: (sessionId: string, index: number, startedAt: number, blob: Blob) =>
     call<{ ok: boolean }>('PUT', `sessions/${sessionId}/audio/${index}`, blob, {
       headers: { 'Content-Type': blob.type || 'audio/mp4', 'X-Started-At': String(startedAt) },
@@ -144,9 +158,9 @@ export const api = {
   check: (id: string, answer: string, spoken = false, alts: string[] = []) => call<CheckResult>('POST', `items/${id}/check`, { answer, spoken, alts }),
   /** Transcribe a few seconds of the learner's voice on the server (much better with an accent than the phone's recognizer). */
   /** `second`: also ask a second recognizer (practice answers); `live`: class captions (not stored for diagnosis). */
-  stt: (blob: Blob, lang: 'en' | 'zh', opts: { live?: boolean; second?: boolean } = {}) =>
-    call<{ text: string; alts: string[] }>('POST', `stt?lang=${lang}${opts.live ? '&live=1' : ''}${opts.second ? '&second=1' : ''}`, blob, {
+  stt: (blob: Blob, lang: 'en' | 'zh', opts: { live?: boolean; second?: boolean; sessionId?: string; lineId?: string } = {}) =>
+    call<{ text: string; alts: string[] }>('POST', `stt?lang=${lang}${opts.live ? '&live=1' : ''}${opts.second ? '&second=1' : ''}${opts.sessionId && opts.lineId ? `&session=${opts.sessionId}&line=${opts.lineId}` : ''}`, blob, {
       headers: { 'Content-Type': (blob.type || 'audio/mp4').split(';')[0], 'X-Audio-Info': audioInfo() },
-    }),
+    }, opts.live ? 40_000 : 0),
   grade: (id: string, correct: boolean) => call<ReviewItem>('POST', `items/${id}/grade`, { correct }),
 };

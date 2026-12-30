@@ -4,8 +4,10 @@ import type { UserSettings } from '../../../shared/settings';
 import { api } from '../../api';
 import { h, icon, replace, toast } from '../../dom';
 import { go } from '../router';
+import { voiceCard } from '../voicecard';
 
-export function settingsScreen(): HTMLElement {
+export function settingsScreen(): { el: HTMLElement; dispose: () => void } {
+  const voice = voiceCard();
   const form = h('div', { class: 'col', style: 'gap:14px' }, h('div', { class: 'muted' }, '加载中…'));
   const status = h('div', { class: 'card' }, h('div', { class: 'muted small' }, '查询中…'));
 
@@ -31,14 +33,16 @@ export function settingsScreen(): HTMLElement {
   void api.settings().then((s) => replace(form, ...fields(s)));
   void paintStatus();
 
-  return h(
+  const el = h(
     'div',
     { class: 'page' },
     h('div', { class: 'row' }, h('button', { class: 'btn icon', 'aria-label': '返回', onClick: () => go('') }, icon('back')), h('h2', null, '设置')),
+    voice.el,
     form,
     status,
     h('a', { class: 'btn', href: 'api/export', download: 'classpilot-backup.json' }, '导出备份（JSON）'),
   );
+  return { el, dispose: voice.dispose };
 }
 
 function fields(s: UserSettings): HTMLElement[] {

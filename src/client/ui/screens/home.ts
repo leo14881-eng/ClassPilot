@@ -2,7 +2,7 @@
 
 import { keepScreenOn } from '../../device';
 import { acquireMic, releaseMic } from '../../voice';
-import type { ClassSession, School } from '../../../shared/types';
+import { SCHOOLS, type ClassSession, type School } from '../../../shared/types';
 import { formatDuration } from '../../../shared/text';
 import { api } from '../../api';
 import { h, icon, replace } from '../../dom';
@@ -23,8 +23,8 @@ export function homeScreen(): HTMLElement {
   const paint = () => {
     replace(
       schoolSeg,
-      ...(['ILA', 'WSE'] as School[]).map((s) =>
-        h('button', { class: 'en', 'aria-pressed': String(school === s), onClick: () => ((school = s), paint()) }, s === 'ILA' ? 'ILA' : 'Wall Street English'),
+      ...SCHOOLS.map(({ id: s, name }) =>
+        h('button', { class: 'en', 'aria-pressed': String(school === s), onClick: () => ((school = s), paint()) }, name),
       ),
     );
     deepBtn.setAttribute('aria-pressed', String(deep));
@@ -152,7 +152,7 @@ function sessionRow(s: ClassSession): HTMLElement {
       'span',
       { class: 'col', style: 'gap:3px;min-width:0' },
       h('span', { class: 'en', style: 'font-weight:700' }, s.topic || '（未填主题）'),
-      h('span', { class: 'small muted' }, `${s.school === 'WSE' ? 'WSE' : 'ILA'} · ${d.getMonth() + 1}月${d.getDate()}日 ${dur}`),
+      h('span', { class: 'small muted' }, `${s.school} · ${d.getMonth() + 1}月${d.getDate()}日 ${dur}`),
     ),
     statusBadge(s),
   );

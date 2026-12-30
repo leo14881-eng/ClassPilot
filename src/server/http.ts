@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join, normalize } from 'node:path';
 import type { UserSettings } from '../shared/settings';
+import { schoolOf } from '../shared/types';
 import type { Ai } from './ai';
 import type { ServerConfig } from './config';
 import type { Store } from './db';
@@ -145,6 +146,15 @@ export function createApp(deps: Deps) {
     if (path === '/api/settings' && method === 'GET') return send(res, 200, service.settings());
     if (path === '/api/settings' && method === 'PUT') return send(res, 200, service.saveSettings(await readJson<Partial<UserSettings>>(req)));
 
+    // The learner's voice, for telling who is speaking. The model itself is only given to his own signed-in phone
+    // (which compares recordings kept there), never logged and not part of the backup export.
+    if (path === '/api/voiceprint' && method === 'GET') return send(res, 200, service.voicePrint());
+    if (path === '/api/voiceprint' && method === 'POST') return send(res, 200, service.enrolVoice(await readBody(req, STT_LIMIT)));
+    if (path === '/api/voiceprint' && method === 'DELETE') {
+      service.forgetVoice();
+      return send(res, 200, { ok: true });
+    }
+
     if (path === '/api/status' && method === 'GET') return send(res, 200, { ...(await ai.status()), items: store.itemCounts() });
     if (path === '/api/status/reset-openrouter' && method === 'POST') {
       ai.resetExhausted();
@@ -158,7 +168,7 @@ export function createApp(deps: Deps) {
         res,
         200,
         service.createSession({
-          school: b.school === 'WSE' ? 'WSE' : 'ILA',
+          school: schoolOf(b.school),
           topic: String(b.topic ?? '').slice(0, 200),
           mode: b.mode === 'chat' ? 'chat' : 'class',
           deepReview: b.deepReview !== false,
@@ -214,6 +224,12 @@ export function createApp(deps: Deps) {
       const b = await readJson<{ id?: string; t?: number; en?: string }>(req);
       if (!b.id || typeof b.en !== 'string') throw new HttpError(400, '缺少内容');
       return send(res, 200, await service.analyzeUtterance(m[1], { id: String(b.id), t: Number(b.t) || 0, en: b.en.slice(0, 2000) }));
+    }
+    m = path.match(/^\/api\/sessions\/([\w-]+)\/voice$/);
+    if (m && method === 'POST') {
+      const b = await readJson<{ verdicts?: Record<string, 'me' | 'other' | 'unsure'>; manual?: boolean }>(req);
+      service.mustSession(m[1]);
+      return send(res, 200, { changed: service.applyVoice(m[1], b.verdicts && typeof b.verdicts === 'object' ? b.verdicts : {}, b.manual === true) });
     }
     m = path.match(/^\/api\/sessions\/([\w-]+)\/audio\/(\d+)$/);
     if (m && method === 'PUT') {
@@ -338,6 +354,8 @@ export function createApp(deps: Deps) {
           second: q.get('second') === '1',
           info: String(req.headers['x-audio-info'] ?? ''),
           model: q.get('model') ?? '',
+          sessionId: q.get('session') ?? undefined,
+          lineId: q.get('line') ?? undefined,
         }),
       );
     }

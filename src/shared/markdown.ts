@@ -53,13 +53,14 @@ export function classMarkdown(s: ClassSession, lines: Line[], r: SessionReview |
     out.push('## 我说错的句子', '', '| 我说的 | 更好的说法 | 为什么 |', '| --- | --- | --- |');
     r.myCorrections.forEach((c) => out.push(`| ${cell(c.said)} | ${cell(c.better)} | ${cell(c.whyZh)} |`));
     out.push('');
-  } else {
-    const mine = lines.filter((l) => l.kind === 'self' && l.en);
-    if (mine.length) {
-      out.push('## 我在课上说的话', '');
-      mine.forEach((l) => out.push(`- ${l.en}`));
-      out.push('');
-    }
+  }
+
+  const mine = lines.filter((l) => l.kind === 'self' && l.en);
+  if (mine.length) {
+    const sure = mine.some((l) => l.voice === 'me');
+    out.push('## 我在课上说的话', '', sure ? '（带 ✓ 的是按声音认出来的，其他是按内容猜的）' : '（按内容猜的，可能不准）', '');
+    mine.forEach((l) => out.push(`- [${formatDuration(l.t)}] ${l.en}${l.voice === 'me' ? ' ✓' : ''}`));
+    out.push('');
   }
 
   if (r?.vocab.length) {
