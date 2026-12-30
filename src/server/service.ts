@@ -62,6 +62,12 @@ export class Service {
     private ai: Ai,
     private dataDir: string,
     private uploadGraceMs = 45_000,
+    /**
+     * Judge the voice during class. Off since 2026-12-30: in the first real class it missed all 10 sentences the
+     * learner marked by hand (it had only been tried on clean public recordings). Until it is measured on real
+     * classes, captions go by the words, as before.
+     */
+    private liveVoice = false,
   ) {
     mkdirSync(join(dataDir, 'audio'), { recursive: true });
   }
@@ -598,7 +604,7 @@ export class Service {
    */
   async speechToText(audio: Buffer, mime: string, language: 'en' | 'zh', opts: { live?: boolean; second?: boolean; info?: string; model?: string; sessionId?: string; lineId?: string } = {}): Promise<{ text: string; alts: string[] }> {
     if (audio.length < 1000) return { text: '', alts: [] };
-    if (opts.live && opts.sessionId && opts.lineId) this.hearVoice(opts.sessionId, opts.lineId, audio);
+    if (this.liveVoice && opts.live && opts.sessionId && opts.lineId) this.hearVoice(opts.sessionId, opts.lineId, audio);
     const t0 = Date.now();
     const model = opts.model && /^(or|oa):[\w./-]{2,80}$/.test(opts.model) ? opts.model : undefined;
     const use = language === 'zh' ? 'zh' : 'en';
@@ -755,6 +761,19 @@ export class Service {
     const path = join(dir, `${String(index).padStart(3, '0')}.${extOf(mime)}`);
     writeFileSync(path, body);
     this.store.putAudio({ id: `${sessionId}-${index}`, sessionId, index, startedAt, mime, path, transcript: null });
+  }
+
+  /** One uploaded piece of a class recording (only for the signed-in learner: to measure voice matching on real classes). */
+  audioPiece(sessionId: string, index: number): { body: Buffer; mime: string } | null {
+    const a = this.store.audioFor(sessionId).find((x) => x.index === index);
+    try {
+      return a ? { body: readFileSync(a.path), mime: a.mime } : null;
+    } catch {
+      return null;
+    }
+  }
+  audioList(sessionId: string): { index: number; startedAt: number }[] {
+    return this.store.audioFor(sessionId).map(({ index, startedAt }) => ({ index, startedAt }));
   }
 
   /** Delete recordings older than the retention window. Runs at start-up and every few hours. */

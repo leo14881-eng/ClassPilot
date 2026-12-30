@@ -239,6 +239,16 @@ export function createApp(deps: Deps) {
       return send(res, 200, { ok: true });
     }
 
+    if (m && method === 'GET') {
+      const a = service.audioPiece(m[1], Number(m[2]));
+      if (!a) throw new HttpError(404, '没有这段录音');
+      res.writeHead(200, { 'Content-Type': a.mime, 'Cache-Control': 'no-store' });
+      res.end(a.body);
+      return;
+    }
+    m = path.match(/^\/api\/sessions\/([\w-]+)\/audio$/);
+    if (m && method === 'GET') return send(res, 200, service.audioList(service.mustSession(m[1]).id));
+
     // Whole-class recording (Voice Memos): PUT each piece, then POST finish.
     m = path.match(/^\/api\/import\/([\w-]{8,40})\/(\d+)$/);
     if (m && method === 'PUT') {

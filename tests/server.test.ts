@@ -103,7 +103,7 @@ before(async () => {
   const cfg: ServerConfig = { ...DEFAULT_CONFIG, dataDir: dir, staticDir, passcode: 'secret-123', openrouterKey: 'or-key', openaiKey: 'oa-key' };
   store = new Store(':memory:');
   const ai = new Ai(cfg, store, fakeFetch);
-  service = new Service(store, ai, dir, 0);
+  service = new Service(store, ai, dir, 0, true);
   process.env.CLASSPILOT_INSECURE_COOKIE = '1';
   const server = createApp({ cfg, store, ai, service });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
@@ -168,6 +168,11 @@ test('full class flow: live lines, audio, post-class review, items', async () =>
 
   const up = await api('PUT', `sessions/${s.id}/audio/0`, new Uint8Array([1, 2, 3, 4]), { 'Content-Type': 'audio/mp4', 'X-Started-At': String(Date.now()) });
   assert.equal(up.status, 200);
+  assert.deepEqual((await api('GET', `sessions/${s.id}/audio`)).data.map((x: { index: number }) => x.index), [0]);
+  const piece = await fetch(`${base}/api/sessions/${s.id}/audio/0`, { headers: { Cookie: cookie } });
+  assert.deepEqual([...new Uint8Array(await piece.arrayBuffer())], [1, 2, 3, 4]);
+  assert.equal((await fetch(`${base}/api/sessions/${s.id}/audio/0`)).status, 401);
+  assert.equal((await api('GET', `sessions/${s.id}/audio/9`)).status, 404);
 
   const ended = (await api('POST', `sessions/${s.id}/end`)).data;
   assert.equal(ended.status, 'processing');
